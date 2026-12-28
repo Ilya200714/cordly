@@ -12,7 +12,11 @@ import type {
   Server,
   UserStatus,
 } from "@/types/db";
-import { VoicePanel } from "@/components/VoicePanel";
+import {
+  VoiceConnection,
+  VoiceStage,
+  type VoiceMemberInfo,
+} from "@/components/VoicePanel";
 
 const EMOJIS = ["😀", "😂", "🔥", "❤️", "🚀", "👍", "👀", "🎉", "😮", "😢", "💯", "✅", "⚡", "🤝", "😎", "🤔", "🧠", "🎮"];
 const QUICK_REACTIONS = ["👍", "❤️", "🔥", "😂", "🚀"];
@@ -94,6 +98,9 @@ export function CordlyApp() {
   const [activeChannelId, setActiveChannelId] = useState<string | null>(null);
   const [activeDmUserId, setActiveDmUserId] = useState<string | null>(null);
   const [activeVoiceChannel, setActiveVoiceChannel] = useState<Channel | null>(null);
+  const [voiceMembers, setVoiceMembers] = useState<VoiceMemberInfo[]>([]);
+  const [voiceDeafened, setVoiceDeafened] = useState(false);
+  const [viewVoiceStage, setViewVoiceStage] = useState(false);
 
   // Composer
   const [msgText, setMsgText] = useState("");
@@ -962,6 +969,7 @@ export function CordlyApp() {
                       key={c.id}
                       onClick={() => {
                         setActiveChannelId(c.id);
+                        setViewVoiceStage(false);
                         setMobileMenu(false);
                       }}
                       className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-sm text-left mb-0.5 transition ${
@@ -982,34 +990,99 @@ export function CordlyApp() {
                   <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 px-2 mb-1.5">
                     Голосовые
                   </div>
-                  {voiceChannels.map((c) => (
-                    <button
-                      key={c.id}
-                      onClick={() => setActiveVoiceChannel(c)}
-                      className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-sm text-left mb-0.5 transition ${
-                        activeVoiceChannel?.id === c.id
-                          ? "bg-emerald-500/15 text-emerald-400 font-medium"
-                          : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
-                      }`}
-                    >
-                      <span>🔊</span>
-                      <span className="truncate">{c.name}</span>
-                    </button>
-                  ))}
+                  {voiceChannels.map((c) => {
+                    const isJoined = activeVoiceChannel?.id === c.id;
+                    return (
+                      <div key={c.id} className="mb-1">
+                        <button
+                          onClick={() => {
+                            if (isJoined) {
+                              setViewVoiceStage(true);
+                            } else {
+                              setActiveVoiceChannel(c);
+                              setViewVoiceStage(true);
+                            }
+                            setMobileMenu(false);
+                          }}
+                          className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-sm text-left transition ${
+                            isJoined
+                              ? "bg-white/[0.08] text-emerald-400 font-medium"
+                              : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+                          }`}
+                        >
+                          <span>🔊</span>
+                          <span className="truncate">{c.name}</span>
+                        </button>
+                        {isJoined && voiceMembers.length > 0 && (
+                          <div className="mt-1 ml-6 space-y-1">
+                            {voiceMembers.map((vm) => {
+                              const prof = getProfile(vm.identity);
+                              return (
+                                <div
+                                  key={vm.identity}
+                                  className="flex items-center gap-2 px-1.5 py-1 rounded-lg hover:bg-white/[0.04]"
+                                >
+                                  <div
+                                    className={`w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white shrink-0 ${
+                                      vm.isSpeaking
+                                        ? "ring-2 ring-emerald-400"
+                                        : ""
+                                    }`}
+                                    style={{
+                                      background: prof?.avatar_color ?? "#6366f1",
+                                    }}
+                                  >
+                                    {(vm.name || "?")[0].toUpperCase()}
+                                  </div>
+                                  <span
+                                    className={`text-xs truncate ${
+                                      vm.isSpeaking
+                                        ? "text-white font-medium"
+                                        : "text-zinc-400"
+                                    }`}
+                                  >
+                                    {vm.name}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </>
           )}
         </div>
 
-        {activeVoiceChannel && me && (
-          <VoicePanel
-            roomName={activeVoiceChannel.id}
-            channelTitle={activeVoiceChannel.name}
-            displayName={me.display_name}
-            userId={me.id}
-            onLeave={() => setActiveVoiceChannel(null)}
-          />
+        {activeVoiceChannel && (
+          <div className="shrink-0 bg-[#121318] border-t border-white/[0.06] px-3 py-2 flex items-center justify-between gap-2">
+            <button
+              onClick={() => setViewVoiceStage(true)}
+              className="min-w-0 text-left"
+            >
+              <div className="text-emerald-400 font-bold text-xs flex items-center gap-1.5 whitespace-nowrap">
+                <span>●</span>
+                <span>Голосовая связь подключена</span>
+              </div>
+              <div className="text-[11px] text-zinc-400 truncate">
+                {activeVoiceChannel.name}
+              </div>
+            </button>
+            <button
+              onClick={() => {
+                setActiveVoiceChannel(null);
+                setVoiceMembers([]);
+                setViewVoiceStage(false);
+              }}
+              title="Отключиться"
+              className="w-8 h-8 rounded-lg flex items-center justify-center bg-rose-500/15 hover:bg-rose-500/30 text-rose-400 shrink-0"
+            >
+              📞
+            </button>
+          </div>
         )}
 
         {/* User panel */}
@@ -1090,7 +1163,34 @@ export function CordlyApp() {
         </header>
 
         <div className="flex-1 flex min-h-0">
-          <section className="flex-1 flex flex-col min-w-0">
+          {activeVoiceChannel && me && (
+            <div className={viewVoiceStage ? "flex-1 flex min-w-0" : "hidden"}>
+              <VoiceConnection
+                roomName={activeVoiceChannel.id}
+                displayName={me.display_name}
+                userId={me.id}
+                onLeave={() => {
+                  setActiveVoiceChannel(null);
+                  setVoiceMembers([]);
+                  setViewVoiceStage(false);
+                }}
+              >
+                <VoiceStage
+                  channelTitle={activeVoiceChannel.name}
+                  deafened={voiceDeafened}
+                  setDeafened={setVoiceDeafened}
+                  onMembersChange={setVoiceMembers}
+                  onLeave={() => {
+                    setActiveVoiceChannel(null);
+                    setVoiceMembers([]);
+                    setViewVoiceStage(false);
+                  }}
+                />
+              </VoiceConnection>
+            </div>
+          )}
+
+          <section className={`${viewVoiceStage && activeVoiceChannel ? "hidden" : "flex"} flex-1 flex-col min-w-0`}>
             <div className="flex-1 overflow-y-auto p-4 space-y-2">
               {mode === "dm" ? (
                 dms.length === 0 ? (

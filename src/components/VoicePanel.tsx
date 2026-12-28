@@ -11,21 +11,27 @@ import {
 } from "@livekit/components-react";
 import { Track } from "livekit-client";
 
-interface VoicePanelProps {
-  roomName: string;
-  channelTitle: string;
-  displayName: string;
-  userId: string;
-  onLeave: () => void;
+export interface VoiceMemberInfo {
+  identity: string;
+  name: string;
+  isSpeaking: boolean;
 }
 
-function VoiceRoomInner({
-  channelTitle,
-  onLeave,
-}: {
+interface VoiceStageProps {
   channelTitle: string;
   onLeave: () => void;
-}) {
+  onMembersChange?: (members: VoiceMemberInfo[]) => void;
+  deafened: boolean;
+  setDeafened: (v: boolean) => void;
+}
+
+export function VoiceStage({
+  channelTitle,
+  onLeave,
+  onMembersChange,
+  deafened,
+  setDeafened,
+}: VoiceStageProps) {
   const participants = useParticipants();
   const {
     localParticipant,
@@ -33,104 +39,142 @@ function VoiceRoomInner({
     isCameraEnabled,
     isScreenShareEnabled,
   } = useLocalParticipant();
-  const [deafened, setDeafened] = useState(false);
 
-  const screenTracks = useTracks([Track.Source.ScreenShare], {
-    onlySubscribed: false,
-  });
+  const videoTracks = useTracks(
+    [Track.Source.Camera, Track.Source.ScreenShare],
+    { onlySubscribed: false }
+  );
 
-  const toggleMic = async () => {
-    await localParticipant.setMicrophoneEnabled(!isMicrophoneEnabled);
-  };
+  useEffect(() => {
+    if (!onMembersChange) return;
+    onMembersChange(
+      participants.map((p) => ({
+        identity: p.identity,
+        name: p.name || p.identity,
+        isSpeaking: p.isSpeaking,
+      }))
+    );
+  }, [participants, onMembersChange]);
 
-  const toggleCam = async () => {
-    await localParticipant.setCameraEnabled(!isCameraEnabled);
-  };
+  const toggleMic = () => localParticipant.setMicrophoneEnabled(!isMicrophoneEnabled);
+  const toggleCam = () => localParticipant.setCameraEnabled(!isCameraEnabled);
+  const toggleScreen = () =>
+    localParticipant.setScreenShareEnabled(!isScreenShareEnabled);
 
-  const toggleScreen = async () => {
-    await localParticipant.setScreenShareEnabled(!isScreenShareEnabled);
-  };
+  const gridCols =
+    participants.length <= 1
+      ? "grid-cols-1 max-w-2xl"
+      : participants.length === 2
+      ? "grid-cols-1 md:grid-cols-2 max-w-5xl"
+      : "grid-cols-2 lg:grid-cols-3 max-w-6xl";
 
   return (
-    <div className="shrink-0 bg-[#232428] border-t border-[#3f4147] p-2.5 text-xs">
-      <div className="mb-2">
-        <div className="text-[#23a55a] font-bold flex items-center gap-1.5 whitespace-nowrap">
-          <span>●</span>
-          <span>Голос подключён</span>
-        </div>
-        <div className="text-[#949ba4] truncate text-[11px] mt-0.5">
-          {channelTitle}
+    <div className="flex-1 flex flex-col bg-[#0b0c10] relative overflow-hidden">
+      {/* Main stage grid */}
+      <div className="flex-1 flex items-center justify-center p-6 overflow-y-auto">
+        <div className={`grid ${gridCols} gap-4 w-full mx-auto`}>
+          {participants.map((p) => {
+            const pTrack = videoTracks.find(
+              (t) => t.participant.identity === p.identity
+            );
+            const initial = (p.name || p.identity || "?")[0].toUpperCase();
+            return (
+              <div
+                key={p.identity}
+                className={`relative aspect-video rounded-2xl overflow-hidden flex items-center justify-center transition-all border-2 ${
+                  p.isSpeaking
+                    ? "border-emerald-400 shadow-[0_0_24px_rgba(52,211,153,0.28)]"
+                    : "border-white/[0.06]"
+                } bg-gradient-to-br from-[#23242e] to-[#171820]`}
+              >
+                {pTrack ? (
+                  <VideoTrack
+                    trackRef={pTrack}
+                    className="w-full h-full object-contain bg-black"
+                  />
+                ) : (
+                  <div
+                    className={`w-24 h-24 rounded-full flex items-center justify-center text-3xl font-bold text-white shadow-xl bg-gradient-to-br from-indigo-500 to-violet-600 transition-transform ${
+                      p.isSpeaking ? "scale-105 ring-4 ring-emerald-400/50" : ""
+                    }`}
+                  >
+                    {initial}
+                  </div>
+                )}
+
+                <div className="absolute left-3 bottom-3 px-2.5 py-1 rounded-lg bg-black/55 backdrop-blur text-xs font-medium text-white flex items-center gap-1.5">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      p.isSpeaking ? "bg-emerald-400" : "bg-zinc-500"
+                    }`}
+                  />
+                  <span>{p.name || p.identity}</span>
+                </div>
+              </div>
+            );
+          })}
         </div>
       </div>
 
-      <div className="grid grid-cols-5 gap-1 mb-2">
-        <button
-          onClick={toggleMic}
-          title={isMicrophoneEnabled ? "Выключить микрофон" : "Включить микрофон"}
-          className={`h-8 rounded flex items-center justify-center bg-[#2b2d31] hover:bg-[#35373c] ${
-            isMicrophoneEnabled ? "text-[#f2f3f5]" : "text-[#f23f43]"
-          }`}
-        >
-          {isMicrophoneEnabled ? "🎤" : "🔇"}
-        </button>
-        <button
-          onClick={() => setDeafened((v) => !v)}
-          title="Звук"
-          className={`h-8 rounded flex items-center justify-center bg-[#2b2d31] hover:bg-[#35373c] ${
-            deafened ? "text-[#f23f43]" : "text-[#f2f3f5]"
-          }`}
-        >
-          🎧
-        </button>
-        <button
-          onClick={toggleCam}
-          title="Камера"
-          className={`h-8 rounded flex items-center justify-center bg-[#2b2d31] hover:bg-[#35373c] ${
-            isCameraEnabled ? "text-[#23a55a]" : "text-[#949ba4]"
-          }`}
-        >
-          📷
-        </button>
-        <button
-          onClick={toggleScreen}
-          title="Демонстрация экрана"
-          className={`h-8 rounded flex items-center justify-center bg-[#2b2d31] hover:bg-[#35373c] ${
-            isScreenShareEnabled ? "text-[#23a55a]" : "text-[#949ba4]"
-          }`}
-        >
-          🖥
-        </button>
-        <button
-          onClick={onLeave}
-          title="Отключиться"
-          className="h-8 rounded flex items-center justify-center bg-[#f23f43]/15 hover:bg-[#f23f43]/30 text-[#f23f43]"
-        >
-          📞
-        </button>
-      </div>
-
-      {screenTracks.length > 0 && (
-        <div className="mb-2 rounded overflow-hidden border border-[#3f4147] bg-black">
-          <VideoTrack trackRef={screenTracks[0]} className="w-full h-28 object-contain" />
-        </div>
-      )}
-
-      <div className="space-y-1 max-h-24 overflow-y-auto">
-        {participants.map((p) => (
-          <div
-            key={p.identity}
-            className="flex items-center gap-2 px-1.5 py-1 rounded bg-[#2b2d31]"
+      {/* Bottom floating controls pill (Discord style) */}
+      <div className="shrink-0 pb-6 flex justify-center px-4">
+        <div className="flex items-center gap-2 bg-[#1c1d24]/95 backdrop-blur-xl border border-white/10 rounded-2xl px-3 py-2 shadow-2xl">
+          <button
+            onClick={toggleMic}
+            title={isMicrophoneEnabled ? "Выключить микрофон" : "Включить микрофон"}
+            className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg transition ${
+              isMicrophoneEnabled
+                ? "bg-white/[0.08] hover:bg-white/[0.15] text-white"
+                : "bg-rose-500/20 text-rose-400 hover:bg-rose-500/30"
+            }`}
           >
-            <span
-              className={`w-2 h-2 rounded-full ${
-                p.isSpeaking
-                  ? "bg-[#23a55a] ring-2 ring-[#23a55a]/40"
-                  : "bg-[#6d737a]"
-              }`}
-            />
-            <span className="truncate text-[#f2f3f5]">{p.name || p.identity}</span>
-          </div>
-        ))}
+            {isMicrophoneEnabled ? "🎤" : "🔇"}
+          </button>
+
+          <button
+            onClick={() => setDeafened(!deafened)}
+            title="Звук"
+            className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg transition ${
+              deafened
+                ? "bg-rose-500/20 text-rose-400 hover:bg-rose-500/30"
+                : "bg-white/[0.08] hover:bg-white/[0.15] text-white"
+            }`}
+          >
+            🎧
+          </button>
+
+          <button
+            onClick={toggleCam}
+            title="Камера"
+            className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg transition ${
+              isCameraEnabled
+                ? "bg-emerald-500/25 text-emerald-300"
+                : "bg-white/[0.08] hover:bg-white/[0.15] text-zinc-300"
+            }`}
+          >
+            📷
+          </button>
+
+          <button
+            onClick={toggleScreen}
+            title="Демонстрация экрана"
+            className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg transition ${
+              isScreenShareEnabled
+                ? "bg-emerald-500/25 text-emerald-300"
+                : "bg-white/[0.08] hover:bg-white/[0.15] text-zinc-300"
+            }`}
+          >
+            🖥
+          </button>
+
+          <button
+            onClick={onLeave}
+            title={`Отключиться от ${channelTitle}`}
+            className="w-14 h-11 rounded-xl flex items-center justify-center text-lg bg-rose-600 hover:bg-rose-500 text-white transition ml-1"
+          >
+            📞
+          </button>
+        </div>
       </div>
 
       {!deafened && <RoomAudioRenderer />}
@@ -138,13 +182,21 @@ function VoiceRoomInner({
   );
 }
 
-export function VoicePanel({
+interface VoiceConnectionProps {
+  roomName: string;
+  displayName: string;
+  userId: string;
+  onLeave: () => void;
+  children: React.ReactNode;
+}
+
+export function VoiceConnection({
   roomName,
-  channelTitle,
   displayName,
   userId,
   onLeave,
-}: VoicePanelProps) {
+  children,
+}: VoiceConnectionProps) {
   const [token, setToken] = useState<string | null>(null);
   const [wsUrl, setWsUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -178,36 +230,31 @@ export function VoicePanel({
 
   if (error) {
     return (
-      <div className="bg-[#232428] border-t border-[#3f4147] p-2.5 text-xs text-[#f23f43] flex items-center justify-between gap-2">
-        <span className="truncate">{error}</span>
-        <button onClick={onLeave} className="underline shrink-0">
-          Закрыть
-        </button>
+      <div className="flex-1 flex items-center justify-center bg-[#0b0c10] text-rose-400 text-sm p-6">
+        {error}
       </div>
     );
   }
 
   if (!token || !wsUrl) {
     return (
-      <div className="bg-[#232428] border-t border-[#3f4147] p-2.5 text-xs text-[#949ba4]">
-        Подключение к {channelTitle}…
+      <div className="flex-1 flex items-center justify-center bg-[#0b0c10] text-zinc-400 text-sm">
+        Подключение к голосовому каналу…
       </div>
     );
   }
 
   return (
-    <div className="shrink-0">
-      <LiveKitRoom
-        token={token}
-        serverUrl={wsUrl}
-        connect={true}
-        audio={true}
-        video={false}
-        onDisconnected={onLeave}
-        style={{ height: "auto" }}
-      >
-        <VoiceRoomInner channelTitle={channelTitle} onLeave={onLeave} />
-      </LiveKitRoom>
-    </div>
+    <LiveKitRoom
+      token={token}
+      serverUrl={wsUrl}
+      connect={true}
+      audio={true}
+      video={false}
+      onDisconnected={onLeave}
+      style={{ display: "contents" }}
+    >
+      {children}
+    </LiveKitRoom>
   );
 }
