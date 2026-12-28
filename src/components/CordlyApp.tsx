@@ -1186,6 +1186,7 @@ export function CordlyApp() {
                   setDeafened={setVoiceDeafened}
                   onMembersChange={setVoiceMembers}
                   onLeave={() => {
+                    sounds.leaveVoice();
                     setActiveVoiceChannel(null);
                     setVoiceMembers([]);
                     setViewVoiceStage(false);

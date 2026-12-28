@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { Profile, UserStatus } from "@/types/db";
 import { isSoundEnabled, setSoundEnabled, sounds } from "@/lib/sounds";
 
@@ -37,6 +37,38 @@ export function SettingsModal({
   const [color, setColor] = useState(me.avatar_color);
   const [soundOn, setSoundOn] = useState(isSoundEnabled());
   const [saving, setSaving] = useState(false);
+
+  // Audio/Video devices & noise suppression
+  const [mics, setMics] = useState<MediaDeviceInfo[]>([]);
+  const [speakers, setSpeakers] = useState<MediaDeviceInfo[]>([]);
+  const [cameras, setCameras] = useState<MediaDeviceInfo[]>([]);
+  const [selectedMic, setSelectedMic] = useState(() =>
+    typeof window !== "undefined" ? localStorage.getItem("cordly_mic_id") || "" : ""
+  );
+  const [selectedSpeaker, setSelectedSpeaker] = useState(() =>
+    typeof window !== "undefined" ? localStorage.getItem("cordly_speaker_id") || "" : ""
+  );
+  const [selectedCam, setSelectedCam] = useState(() =>
+    typeof window !== "undefined" ? localStorage.getItem("cordly_cam_id") || "" : ""
+  );
+  const [noiseSuppression, setNoiseSuppression] = useState(() =>
+    typeof window !== "undefined" ? localStorage.getItem("cordly_noise") !== "off" : true
+  );
+  const [echoCancel, setEchoCancel] = useState(() =>
+    typeof window !== "undefined" ? localStorage.getItem("cordly_echo") !== "off" : true
+  );
+
+  useEffect(() => {
+    if (tab !== "voice" || typeof navigator === "undefined" || !navigator.mediaDevices) return;
+    navigator.mediaDevices
+      .enumerateDevices()
+      .then((list) => {
+        setMics(list.filter((d) => d.kind === "audioinput"));
+        setSpeakers(list.filter((d) => d.kind === "audiooutput"));
+        setCameras(list.filter((d) => d.kind === "videoinput"));
+      })
+      .catch(() => {});
+  }, [tab]);
 
   const toggleSounds = () => {
     const next = !soundOn;
@@ -214,9 +246,122 @@ export function SettingsModal({
 
           {tab === "voice" && (
             <div className="space-y-5">
-              <h2 className="text-xl font-bold">Голос и звуковые эффекты</h2>
+              <h2 className="text-xl font-bold">Голос, устройства и звуки</h2>
               <div className="bg-[#181920] border border-white/10 rounded-2xl p-5 space-y-4">
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+                    Микрофон (ввод)
+                  </label>
+                  <select
+                    value={selectedMic}
+                    onChange={(e) => {
+                      setSelectedMic(e.target.value);
+                      localStorage.setItem("cordly_mic_id", e.target.value);
+                    }}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+                  >
+                    <option value="">По умолчанию</option>
+                    {mics.map((d, i) => (
+                      <option key={d.deviceId || i} value={d.deviceId}>
+                        {d.label || `Микрофон ${i + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+                    Наушники / динамики (вывод)
+                  </label>
+                  <select
+                    value={selectedSpeaker}
+                    onChange={(e) => {
+                      setSelectedSpeaker(e.target.value);
+                      localStorage.setItem("cordly_speaker_id", e.target.value);
+                    }}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+                  >
+                    <option value="">По умолчанию</option>
+                    {speakers.map((d, i) => (
+                      <option key={d.deviceId || i} value={d.deviceId}>
+                        {d.label || `Динамики ${i + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+                    Камера
+                  </label>
+                  <select
+                    value={selectedCam}
+                    onChange={(e) => {
+                      setSelectedCam(e.target.value);
+                      localStorage.setItem("cordly_cam_id", e.target.value);
+                    }}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+                  >
+                    <option value="">По умолчанию</option>
+                    {cameras.map((d, i) => (
+                      <option key={d.deviceId || i} value={d.deviceId}>
+                        {d.label || `Камера ${i + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="border-t border-white/10 pt-4 flex items-center justify-between">
+                  <div>
+                    <div className="font-semibold text-sm">Шумоподавление</div>
+                    <div className="text-xs text-zinc-400">
+                      Убирает фоновый шум с микрофона
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => {
+                      const next = !noiseSuppression;
+                      setNoiseSuppression(next);
+                      localStorage.setItem("cordly_noise", next ? "on" : "off");
+                    }}
+                    className={`w-12 h-7 rounded-full transition relative ${
+                      noiseSuppression ? "bg-emerald-500" : "bg-zinc-600"
+                    }`}
+                  >
+                    <span
+                      className={`w-5 h-5 rounded-full bg-white absolute top-1 transition-all ${
+                        noiseSuppression ? "left-6" : "left-1"
+                      }`}
+                    />
+                  </button>
+                </div>
+
                 <div className="flex items-center justify-between">
+                  <div>
+                    <div className="font-semibold text-sm">Подавление эха</div>
+                    <div className="text-xs text-zinc-400">
+                      Предотвращает эхо при разговоре без наушников
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => {
+                      const next = !echoCancel;
+                      setEchoCancel(next);
+                      localStorage.setItem("cordly_echo", next ? "on" : "off");
+                    }}
+                    className={`w-12 h-7 rounded-full transition relative ${
+                      echoCancel ? "bg-emerald-500" : "bg-zinc-600"
+                    }`}
+                  >
+                    <span
+                      className={`w-5 h-5 rounded-full bg-white absolute top-1 transition-all ${
+                        echoCancel ? "left-6" : "left-1"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="border-t border-white/10 pt-4 flex items-center justify-between">
                   <div>
                     <div className="font-semibold text-sm">Звуки как в Discord</div>
                     <div className="text-xs text-zinc-400">
