@@ -94,8 +94,8 @@ export function CordlyApp() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [dms, setDms] = useState<DirectMessage[]>([]);
 
-  // Mode: server vs DM vs Friends home
-  const [mode, setMode] = useState<"server" | "dm">("server");
+  // Mode: server vs DM vs Friends home (default to DM/Friends on login)
+  const [mode, setMode] = useState<"server" | "dm">("dm");
   const [friendsTab, setFriendsTab] = useState<"online" | "all" | "pending" | "add">("online");
   const [friendSearch, setFriendSearch] = useState("");
   const [activeServerId, setActiveServerId] = useState<string | null>(null);
@@ -1027,7 +1027,7 @@ export function CordlyApp() {
                                   className="flex items-center gap-2 px-1.5 py-1 rounded-lg hover:bg-white/[0.04]"
                                 >
                                   <div
-                                    className={`w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white shrink-0 ${
+                                    className={`w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white shrink-0 overflow-hidden ${
                                       vm.isSpeaking
                                         ? "ring-2 ring-emerald-400"
                                         : ""
@@ -1036,7 +1036,11 @@ export function CordlyApp() {
                                       background: prof?.avatar_color ?? "#6366f1",
                                     }}
                                   >
-                                    {(vm.name || "?")[0].toUpperCase()}
+                                    {prof?.avatar_url ? (
+                                      <img src={prof.avatar_url} alt="" className="w-full h-full object-cover" />
+                                    ) : (
+                                      (vm.name || "?")[0].toUpperCase()
+                                    )}
                                   </div>
                                   <span
                                     className={`text-xs truncate ${
@@ -1097,10 +1101,14 @@ export function CordlyApp() {
             className="flex items-center gap-2 min-w-0 hover:bg-white/[0.06] p-1.5 rounded-lg transition"
           >
             <div
-              className="w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs text-white shrink-0 relative"
+              className="w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs text-white shrink-0 relative overflow-hidden"
               style={{ background: me?.avatar_color ?? "#6366f1" }}
             >
-              {(me?.display_name ?? "U")[0].toUpperCase()}
+              {me?.avatar_url ? (
+                <img src={me.avatar_url} alt="" className="w-full h-full object-cover" />
+              ) : (
+                (me?.display_name ?? "U")[0].toUpperCase()
+              )}
               <span
                 className={`w-2.5 h-2.5 rounded-full absolute -right-0.5 -bottom-0.5 border-2 border-[#0d0e12] ${
                   STATUS_DOT[me?.status ?? "online"]
