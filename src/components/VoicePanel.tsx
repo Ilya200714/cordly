@@ -44,10 +44,13 @@ export function VoiceStage({
     isScreenShareEnabled,
   } = useLocalParticipant();
 
-  const videoTracks = useTracks(
-    [Track.Source.Camera, Track.Source.ScreenShare],
-    { onlySubscribed: false }
-  );
+  const cameraTracks = useTracks([Track.Source.Camera], {
+    onlySubscribed: false,
+  }).filter((t) => !t.publication.isMuted);
+
+  const screenTracks = useTracks([Track.Source.ScreenShare], {
+    onlySubscribed: false,
+  }).filter((t) => !t.publication.isMuted);
 
   useEffect(() => {
     if (!onMembersChange) return;
@@ -84,8 +87,33 @@ export function VoiceStage({
     <div className="flex-1 flex flex-col bg-[#0b0c10] relative overflow-hidden">
       <div className="flex-1 flex items-center justify-center p-6 overflow-y-auto">
         <div className={`grid ${gridCols} gap-4 w-full mx-auto`}>
+          {screenTracks.map((st) => (
+            <div
+              key={`screen-${st.participant.identity}`}
+              className="relative aspect-video rounded-2xl overflow-hidden flex items-center justify-center border-2 border-indigo-500/60 bg-black"
+            >
+              <VideoTrack trackRef={st} className="w-full h-full object-contain bg-black" />
+              <button
+                onClick={(e) => {
+                  const tile = e.currentTarget.parentElement;
+                  if (tile && tile.requestFullscreen) {
+                    tile.requestFullscreen().catch(() => {});
+                  }
+                }}
+                title="На весь экран"
+                className="absolute right-3 top-3 px-2 py-1 rounded-lg bg-black/60 hover:bg-black/80 text-xs text-white"
+              >
+                ⛶
+              </button>
+              <div className="absolute left-3 bottom-3 px-2.5 py-1 rounded-lg bg-black/65 backdrop-blur text-xs font-medium text-white flex items-center gap-1.5">
+                <span className="text-rose-400">●</span>
+                <span>Экран: {st.participant.name || st.participant.identity}</span>
+              </div>
+            </div>
+          ))}
+
           {participants.map((p) => {
-            const pTrack = videoTracks.find(
+            const pCam = cameraTracks.find(
               (t) => t.participant.identity === p.identity
             );
             const initial = (p.name || p.identity || "?")[0].toUpperCase();
@@ -99,10 +127,10 @@ export function VoiceStage({
                     : "border-white/[0.06]"
                 } bg-gradient-to-br from-[#23242e] to-[#171820]`}
               >
-                {pTrack ? (
+                {pCam ? (
                   <>
                     <VideoTrack
-                      trackRef={pTrack}
+                      trackRef={pCam}
                       className="w-full h-full object-contain bg-black"
                     />
                     <button
@@ -142,6 +170,11 @@ export function VoiceStage({
                   {!p.isMicrophoneEnabled && (
                     <span className="text-rose-400 text-[11px]" title="Микрофон выключен">
                       🔇
+                    </span>
+                  )}
+                  {p.isLocal && deafened && (
+                    <span className="text-rose-400 text-[11px]" title="Звук выключен">
+                      🔕
                     </span>
                   )}
                 </div>
