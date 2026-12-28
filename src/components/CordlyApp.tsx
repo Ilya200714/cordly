@@ -692,6 +692,7 @@ export function CordlyApp() {
   };
 
   const handleSignOut = async () => {
+    if (!confirm("Точно ли вы хотите выйти из аккаунта?")) return;
     setActiveVoiceChannel(null);
     await supabase.auth.signOut();
   };
@@ -1129,13 +1130,6 @@ export function CordlyApp() {
               className="text-sm p-1.5 rounded-lg hover:bg-white/[0.06]"
             >
               ⚙️
-            </button>
-            <button
-              onClick={handleSignOut}
-              title="Выйти"
-              className="text-xs text-zinc-400 hover:text-rose-400 p-1.5 rounded-lg hover:bg-white/[0.06]"
-            >
-              ↪
             </button>
           </div>
         </div>
@@ -1645,10 +1639,14 @@ export function CordlyApp() {
                     className="w-full flex items-center gap-2.5 p-1.5 rounded-xl hover:bg-white/[0.05] text-left transition"
                   >
                     <div
-                      className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 relative"
+                      className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 relative overflow-hidden"
                       style={{ background: p.avatar_color }}
                     >
-                      {p.display_name[0]?.toUpperCase()}
+                      {p.avatar_url ? (
+                        <img src={p.avatar_url} alt="" className="w-full h-full object-cover" />
+                      ) : (
+                        p.display_name[0]?.toUpperCase()
+                      )}
                       <span
                         className={`w-2.5 h-2.5 rounded-full absolute -right-0.5 -bottom-0.5 border-2 border-[#16171d] ${
                           STATUS_DOT[p.status] ?? "bg-emerald-400"
