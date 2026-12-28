@@ -1,0 +1,39 @@
+export type UserStatus = "online" | "idle" | "dnd" | "invisible";
+
+export interface Profile {
+  id: string;
+  username: string;
+  display_name: string;
+  avatar_color: string;
+  status: UserStatus;
+  custom_status: string;
+  created_at: string;
+}
+
+export interface Server {
+  id: string;
+  name: string;
+  short: string;
+  owner_id: string;
+  created_at: string;
+}
+
+export interface Channel {
+  id: string;
+  server_id: string;
+  name: string;
+  type: "text" | "voice";
+  topic: string;
+  position: number;
+  created_at: string;
+}
+
+export interface Message {
+  id: string;
+  channel_id: string;
+  author_id: string;
+  content: string;
+  edited: boolean;
+  created_at: string;
+  profiles?: Profile | null;
+}
