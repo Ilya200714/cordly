@@ -685,9 +685,9 @@ export function CordlyApp() {
       <aside
         className={`${
           mobileMenu ? "fixed left-[72px] inset-y-0 z-40 flex" : "hidden md:flex"
-        } w-60 shrink-0 ${bgSide} flex-col border-r ${borderCol}`}
+        } w-60 shrink-0 h-full min-h-0 ${bgSide} flex-col border-r ${borderCol}`}
       >
-        <div className={`h-12 px-4 flex items-center justify-between font-bold text-sm border-b ${borderCol}`}>
+        <div className={`h-12 shrink-0 px-4 flex items-center justify-between font-bold text-sm border-b ${borderCol}`}>
           <span className="truncate">{activeServer?.name ?? "Нет серверов"}</span>
           <div className="flex items-center gap-1">
             {activeServer && (
@@ -711,7 +711,7 @@ export function CordlyApp() {
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-2 space-y-4">
+        <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-4">
           {textChannels.length > 0 && (
             <div>
               <div className="text-[11px] font-bold uppercase text-[#949ba4] px-2 mb-1">

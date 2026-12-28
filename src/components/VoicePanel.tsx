@@ -52,59 +52,61 @@ function VoiceRoomInner({
   };
 
   return (
-    <div className="bg-[#232428] border-t border-[#3f4147] p-2.5 text-xs">
-      <div className="flex items-center justify-between mb-2">
-        <div className="min-w-0">
-          <div className="text-[#23a55a] font-bold flex items-center gap-1">
-            <span>●</span> Голос подключён
-          </div>
-          <div className="text-[#949ba4] truncate">{channelTitle}</div>
+    <div className="shrink-0 bg-[#232428] border-t border-[#3f4147] p-2.5 text-xs">
+      <div className="mb-2">
+        <div className="text-[#23a55a] font-bold flex items-center gap-1.5 whitespace-nowrap">
+          <span>●</span>
+          <span>Голос подключён</span>
         </div>
-        <div className="flex items-center gap-0.5">
-          <button
-            onClick={toggleMic}
-            title={isMicrophoneEnabled ? "Выключить микрофон" : "Включить микрофон"}
-            className={`w-7 h-7 rounded flex items-center justify-center hover:bg-[#35373c] ${
-              isMicrophoneEnabled ? "text-[#f2f3f5]" : "text-[#f23f43]"
-            }`}
-          >
-            {isMicrophoneEnabled ? "🎤" : "🔇"}
-          </button>
-          <button
-            onClick={() => setDeafened((v) => !v)}
-            title="Звук"
-            className={`w-7 h-7 rounded flex items-center justify-center hover:bg-[#35373c] ${
-              deafened ? "text-[#f23f43]" : "text-[#f2f3f5]"
-            }`}
-          >
-            🎧
-          </button>
-          <button
-            onClick={toggleCam}
-            title="Камера"
-            className={`w-7 h-7 rounded flex items-center justify-center hover:bg-[#35373c] ${
-              isCameraEnabled ? "text-[#23a55a]" : "text-[#949ba4]"
-            }`}
-          >
-            📷
-          </button>
-          <button
-            onClick={toggleScreen}
-            title="Демонстрация экрана"
-            className={`w-7 h-7 rounded flex items-center justify-center hover:bg-[#35373c] ${
-              isScreenShareEnabled ? "text-[#23a55a]" : "text-[#949ba4]"
-            }`}
-          >
-            🖥
-          </button>
-          <button
-            onClick={onLeave}
-            title="Отключиться"
-            className="w-7 h-7 rounded flex items-center justify-center text-[#f23f43] hover:bg-[#35373c]"
-          >
-            📞
-          </button>
+        <div className="text-[#949ba4] truncate text-[11px] mt-0.5">
+          {channelTitle}
         </div>
+      </div>
+
+      <div className="grid grid-cols-5 gap-1 mb-2">
+        <button
+          onClick={toggleMic}
+          title={isMicrophoneEnabled ? "Выключить микрофон" : "Включить микрофон"}
+          className={`h-8 rounded flex items-center justify-center bg-[#2b2d31] hover:bg-[#35373c] ${
+            isMicrophoneEnabled ? "text-[#f2f3f5]" : "text-[#f23f43]"
+          }`}
+        >
+          {isMicrophoneEnabled ? "🎤" : "🔇"}
+        </button>
+        <button
+          onClick={() => setDeafened((v) => !v)}
+          title="Звук"
+          className={`h-8 rounded flex items-center justify-center bg-[#2b2d31] hover:bg-[#35373c] ${
+            deafened ? "text-[#f23f43]" : "text-[#f2f3f5]"
+          }`}
+        >
+          🎧
+        </button>
+        <button
+          onClick={toggleCam}
+          title="Камера"
+          className={`h-8 rounded flex items-center justify-center bg-[#2b2d31] hover:bg-[#35373c] ${
+            isCameraEnabled ? "text-[#23a55a]" : "text-[#949ba4]"
+          }`}
+        >
+          📷
+        </button>
+        <button
+          onClick={toggleScreen}
+          title="Демонстрация экрана"
+          className={`h-8 rounded flex items-center justify-center bg-[#2b2d31] hover:bg-[#35373c] ${
+            isScreenShareEnabled ? "text-[#23a55a]" : "text-[#949ba4]"
+          }`}
+        >
+          🖥
+        </button>
+        <button
+          onClick={onLeave}
+          title="Отключиться"
+          className="h-8 rounded flex items-center justify-center bg-[#f23f43]/15 hover:bg-[#f23f43]/30 text-[#f23f43]"
+        >
+          📞
+        </button>
       </div>
 
       {screenTracks.length > 0 && (
@@ -194,15 +196,18 @@ export function VoicePanel({
   }
 
   return (
-    <LiveKitRoom
-      token={token}
-      serverUrl={wsUrl}
-      connect={true}
-      audio={true}
-      video={false}
-      onDisconnected={onLeave}
-    >
-      <VoiceRoomInner channelTitle={channelTitle} onLeave={onLeave} />
-    </LiveKitRoom>
+    <div className="shrink-0">
+      <LiveKitRoom
+        token={token}
+        serverUrl={wsUrl}
+        connect={true}
+        audio={true}
+        video={false}
+        onDisconnected={onLeave}
+        style={{ height: "auto" }}
+      >
+        <VoiceRoomInner channelTitle={channelTitle} onLeave={onLeave} />
+      </LiveKitRoom>
+    </div>
   );
 }
