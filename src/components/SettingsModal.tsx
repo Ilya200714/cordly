@@ -1,10 +1,19 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Profile, UserStatus } from "@/types/db";
+import { supabase } from "@/lib/supabase";
 import { isSoundEnabled, setSoundEnabled, sounds } from "@/lib/sounds";
 
 const AVATAR_COLORS = ["#6366f1", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899"];
+const PRESET_GIFS = [
+  "https://media.giphy.com/media/v1.Y2lkPTc5MGI3NjExaG5tYnQ4Zm9tZGd5YnQ5a3h4b2R5eG5xY2x4b2R5eG5xY2x4b2R5/JIX9t2j0ZTN9S/giphy.gif",
+  "https://media.giphy.com/media/3o7aD2saalBwwftBIY/giphy.gif",
+  "https://media.giphy.com/media/l0HlBO7eyXzSZkJri/giphy.gif",
+  "https://media.giphy.com/media/26tn33aiTi1jkl6H6/giphy.gif",
+  "https://media.giphy.com/media/xT9IgG50Fb7Mi0prBC/giphy.gif",
+  "https://media.giphy.com/media/3oriO0OEd9QIDdllqo/giphy.gif",
+];
 
 interface SettingsModalProps {
   me: Profile;
@@ -15,6 +24,7 @@ interface SettingsModalProps {
     status: UserStatus;
     custom_status: string;
     avatar_color: string;
+    avatar_url: string | null;
   }) => Promise<void>;
   onSignOut: () => void;
   onClose: () => void;
@@ -35,6 +45,9 @@ export function SettingsModal({
   const [status, setStatus] = useState<UserStatus>(me.status);
   const [custom, setCustom] = useState(me.custom_status || "");
   const [color, setColor] = useState(me.avatar_color);
+  const [avatarUrl, setAvatarUrl] = useState<string | null>(me.avatar_url ?? null);
+  const [uploading, setUploading] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
   const [soundOn, setSoundOn] = useState(isSoundEnabled());
   const [saving, setSaving] = useState(false);
 
@@ -77,6 +90,31 @@ export function SettingsModal({
     if (next) sounds.unmute();
   };
 
+  const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = "";
+    setUploading(true);
+    try {
+      const ext = file.name.split(".").pop() || "png";
+      const path = `avatars/${me.id}_${Date.now()}.${ext}`;
+      const { error } = await supabase.storage
+        .from("chat-images")
+        .upload(path, file, { upsert: true });
+      if (!error) {
+        const { data } = supabase.storage.from("chat-images").getPublicUrl(path);
+        setAvatarUrl(data.publicUrl);
+      } else {
+        // Fallback to local data URL preview if Storage isn't set up yet
+        const reader = new FileReader();
+        reader.onload = () => setAvatarUrl(String(reader.result));
+        reader.readAsDataURL(file);
+      }
+    } finally {
+      setUploading(false);
+    }
+  };
+
   const handleSave = async () => {
     setSaving(true);
     await onSaveProfile({
@@ -84,6 +122,7 @@ export function SettingsModal({
       status,
       custom_status: custom.trim(),
       avatar_color: color,
+      avatar_url: avatarUrl,
     });
     setSaving(false);
   };
@@ -144,14 +183,63 @@ export function SettingsModal({
               <div className="bg-[#181920] border border-white/10 rounded-2xl p-5 space-y-4">
                 <div className="flex items-center gap-4">
                   <div
-                    className="w-16 h-16 rounded-full flex items-center justify-center text-2xl font-bold text-white"
+                    className="w-16 h-16 rounded-full flex items-center justify-center text-2xl font-bold text-white overflow-hidden shrink-0"
                     style={{ background: color }}
                   >
-                    {(name || "U")[0].toUpperCase()}
+                    {avatarUrl ? (
+                      <img src={avatarUrl} alt="" className="w-full h-full object-cover" />
+                    ) : (
+                      (name || "U")[0].toUpperCase()
+                    )}
                   </div>
-                  <div>
+                  <div className="space-y-1.5">
                     <div className="font-bold text-lg">{name}</div>
-                    <div className="text-xs text-zinc-400">@{me.username}</div>
+                    <input
+                      ref={avatarInputRef}
+                      type="file"
+                      accept="image/*,.gif"
+                      className="hidden"
+                      onChange={handleAvatarUpload}
+                    />
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => avatarInputRef.current?.click()}
+                        disabled={uploading}
+                        className="px-3 py-1 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold"
+                      >
+                        {uploading ? "Загрузка…" : "📷 Загрузить фото / GIF"}
+                      </button>
+                      {avatarUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setAvatarUrl(null)}
+                          className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-zinc-300"
+                        >
+                          Убрать
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-2">
+                    Или выберите готовую GIF-аватарку
+                  </label>
+                  <div className="flex flex-wrap gap-2">
+                    {PRESET_GIFS.map((g) => (
+                      <button
+                        key={g}
+                        type="button"
+                        onClick={() => setAvatarUrl(g)}
+                        className={`w-11 h-11 rounded-full overflow-hidden border-2 transition ${
+                          avatarUrl === g ? "border-indigo-400 scale-110" : "border-white/10 hover:border-white/40"
+                        }`}
+                      >
+                        <img src={g} alt="" className="w-full h-full object-cover" />
+                      </button>
+                    ))}
                   </div>
                 </div>
 

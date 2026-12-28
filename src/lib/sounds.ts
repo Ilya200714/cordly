@@ -1,11 +1,13 @@
-// Pure Web Audio API Discord-like sound effects (zero external files)
+// Realistic Discord-inspired sound engine using layered Web Audio synthesis
 
 let audioCtx: AudioContext | null = null;
 
 function getCtx(): AudioContext | null {
   if (typeof window === "undefined") return null;
   if (!audioCtx) {
-    const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AC =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AC) return null;
     audioCtx = new AC();
   }
@@ -15,23 +17,64 @@ function getCtx(): AudioContext | null {
   return audioCtx;
 }
 
-function playTone(
+function playMarimba(
   freq: number,
   duration: number,
-  startOffset = 0,
-  type: OscillatorType = "sine",
-  volume = 0.08
+  delay = 0,
+  volume = 0.14
 ) {
   const ctx = getCtx();
   if (!ctx) return;
-  const now = ctx.currentTime + startOffset;
+  const now = ctx.currentTime + delay;
+
+  const osc1 = ctx.createOscillator();
+  const osc2 = ctx.createOscillator();
+  const filter = ctx.createBiquadFilter();
+  const gain = ctx.createGain();
+
+  osc1.type = "sine";
+  osc1.frequency.setValueAtTime(freq, now);
+  osc2.type = "triangle";
+  osc2.frequency.setValueAtTime(freq * 2, now);
+
+  filter.type = "lowpass";
+  filter.frequency.setValueAtTime(Math.min(freq * 4, 3200), now);
+  filter.frequency.exponentialRampToValueAtTime(freq * 1.4, now + duration);
+
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.linearRampToValueAtTime(volume, now + 0.008);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+  osc1.connect(filter);
+  const osc2Gain = ctx.createGain();
+  osc2Gain.gain.setValueAtTime(0.22, now);
+  osc2.connect(osc2Gain);
+  osc2Gain.connect(filter);
+
+  filter.connect(gain);
+  gain.connect(ctx.destination);
+
+  osc1.start(now);
+  osc2.start(now);
+  osc1.stop(now + duration + 0.03);
+  osc2.stop(now + duration + 0.03);
+}
+
+function playClick(startFreq: number, endFreq: number, duration = 0.065, delay = 0, volume = 0.12) {
+  const ctx = getCtx();
+  if (!ctx) return;
+  const now = ctx.currentTime + delay;
+
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
-  osc.type = type;
-  osc.frequency.setValueAtTime(freq, now);
+  osc.type = "sine";
+  osc.frequency.setValueAtTime(startFreq, now);
+  osc.frequency.exponentialRampToValueAtTime(endFreq, now + duration);
+
   gain.gain.setValueAtTime(0.0001, now);
-  gain.gain.exponentialRampToValueAtTime(volume, now + 0.015);
+  gain.gain.linearRampToValueAtTime(volume, now + 0.005);
   gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
   osc.connect(gain);
   gain.connect(ctx.destination);
   osc.start(now);
@@ -49,49 +92,57 @@ export function setSoundEnabled(on: boolean) {
 }
 
 export const sounds = {
+  // Warm ascending 2-note pop like Discord join
   joinVoice() {
     if (!isSoundEnabled()) return;
-    playTone(523.25, 0.12, 0, "sine", 0.09); // C5
-    playTone(659.25, 0.16, 0.08, "sine", 0.09); // E5
+    playMarimba(440, 0.16, 0, 0.14);
+    playMarimba(587.33, 0.24, 0.075, 0.16);
   },
+  // Soft descending 2-note drop like Discord leave
   leaveVoice() {
     if (!isSoundEnabled()) return;
-    playTone(587.33, 0.12, 0, "sine", 0.08); // D5
-    playTone(392.0, 0.18, 0.09, "sine", 0.08); // G4
+    playMarimba(523.25, 0.14, 0, 0.13);
+    playMarimba(329.63, 0.22, 0.08, 0.13);
   },
+  // Crisp mute click
   mute() {
     if (!isSoundEnabled()) return;
-    playTone(340, 0.07, 0, "triangle", 0.07);
-    playTone(250, 0.09, 0.05, "triangle", 0.06);
+    playClick(360, 170, 0.07, 0, 0.13);
   },
+  // Crisp unmute pop
   unmute() {
     if (!isSoundEnabled()) return;
-    playTone(320, 0.07, 0, "triangle", 0.07);
-    playTone(460, 0.09, 0.05, "triangle", 0.07);
+    playClick(200, 420, 0.07, 0, 0.13);
   },
+  // Double-step deafen
   deafen() {
     if (!isSoundEnabled()) return;
-    playTone(280, 0.08, 0, "sine", 0.08);
-    playTone(190, 0.12, 0.06, "sine", 0.07);
+    playClick(420, 240, 0.06, 0, 0.11);
+    playClick(280, 140, 0.08, 0.055, 0.12);
   },
+  // Double-step undeafen
   undeafen() {
     if (!isSoundEnabled()) return;
-    playTone(300, 0.08, 0, "sine", 0.08);
-    playTone(520, 0.12, 0.06, "sine", 0.08);
+    playClick(220, 380, 0.06, 0, 0.11);
+    playClick(320, 560, 0.08, 0.055, 0.12);
   },
+  // Airy 3-note chord for screen share start
   screenShareStart() {
     if (!isSoundEnabled()) return;
-    playTone(440, 0.09, 0, "sine", 0.08);
-    playTone(554.37, 0.09, 0.07, "sine", 0.08);
-    playTone(659.25, 0.16, 0.14, "sine", 0.08);
+    playMarimba(523.25, 0.18, 0, 0.11);
+    playMarimba(659.25, 0.18, 0.06, 0.11);
+    playMarimba(783.99, 0.28, 0.12, 0.12);
   },
+  // Soft downward close for screen share stop
   screenShareStop() {
     if (!isSoundEnabled()) return;
-    playTone(659.25, 0.09, 0, "sine", 0.07);
-    playTone(440, 0.16, 0.08, "sine", 0.07);
+    playMarimba(659.25, 0.15, 0, 0.1);
+    playMarimba(440, 0.22, 0.07, 0.1);
   },
+  // Soft incoming message notification
   message() {
     if (!isSoundEnabled()) return;
-    playTone(720, 0.07, 0, "sine", 0.05);
+    playMarimba(659.25, 0.1, 0, 0.08);
+    playMarimba(880, 0.14, 0.05, 0.06);
   },
 };

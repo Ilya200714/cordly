@@ -96,7 +96,7 @@ export function CordlyApp() {
 
   // Mode: server vs DM vs Friends home
   const [mode, setMode] = useState<"server" | "dm">("server");
-  const [friendsTab, setFriendsTab] = useState<"online" | "all">("online");
+  const [friendsTab, setFriendsTab] = useState<"online" | "all" | "pending" | "add">("online");
   const [friendSearch, setFriendSearch] = useState("");
   const [activeServerId, setActiveServerId] = useState<string | null>(null);
   const [activeChannelId, setActiveChannelId] = useState<string | null>(null);
@@ -1218,9 +1218,67 @@ export function CordlyApp() {
                   >
                     Все
                   </button>
+                  <button
+                    onClick={() => setFriendsTab("pending")}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                      friendsTab === "pending" ? "bg-white/15 text-white" : "text-zinc-400 hover:bg-white/[0.06]"
+                    }`}
+                  >
+                    Ожидание
+                  </button>
+                  <button
+                    onClick={() => setFriendsTab("add")}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
+                      friendsTab === "add"
+                        ? "bg-emerald-500/20 text-emerald-400"
+                        : "bg-indigo-500 hover:bg-indigo-400 text-white"
+                    }`}
+                  >
+                    Добавить в друзья
+                  </button>
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-5">
+                  {friendsTab === "add" ? (
+                    <div className="max-w-lg">
+                      <h3 className="text-base font-bold uppercase mb-1">Добавить в друзья</h3>
+                      <p className="text-xs text-zinc-400 mb-4">
+                        Найдите пользователя по имени и начните переписку.
+                      </p>
+                      <div className="flex gap-2">
+                        <input
+                          value={friendSearch}
+                          onChange={(e) => setFriendSearch(e.target.value)}
+                          placeholder="Введите имя пользователя…"
+                          className="flex-1 px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none focus:border-indigo-500"
+                        />
+                        <button
+                          onClick={() => {
+                            const found = profiles.find(
+                              (p) =>
+                                p.id !== session.user.id &&
+                                (p.display_name.toLowerCase() === friendSearch.trim().toLowerCase() ||
+                                  p.username.toLowerCase() === friendSearch.trim().toLowerCase())
+                            );
+                            if (found) {
+                              setActiveDmUserId(found.id);
+                              notify(`Открыт диалог с ${found.display_name}`, "ok");
+                            } else {
+                              notify("Пользователь с таким именем не найден");
+                            }
+                          }}
+                          className="px-4 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold text-white"
+                        >
+                          Написать
+                        </button>
+                      </div>
+                    </div>
+                  ) : friendsTab === "pending" ? (
+                    <div className="text-sm text-zinc-400 py-10 text-center">
+                      Входящих запросов в друзья пока нет.
+                    </div>
+                  ) : (
+                    <>
                   <input
                     value={friendSearch}
                     onChange={(e) => setFriendSearch(e.target.value)}
@@ -1280,6 +1338,8 @@ export function CordlyApp() {
                         </div>
                       ))}
                   </div>
+                    </>
+                  )}
                 </div>
               </div>
             ) : (

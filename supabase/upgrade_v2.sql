@@ -3,7 +3,8 @@
 -- Вставьте в Supabase -> SQL Editor -> New query -> Run
 -- ============================================================
 
--- 1. Reactions & image_url on messages
+-- 1. Reactions & image_url on messages + avatar_url on profiles
+alter table public.profiles add column if not exists avatar_url text;
 alter table public.messages add column if not exists image_url text;
 alter table public.messages add column if not exists reactions jsonb not null default '{}'::jsonb;
 
