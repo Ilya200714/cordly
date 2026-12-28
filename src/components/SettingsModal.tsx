@@ -1,0 +1,305 @@
+"use client";
+
+import { useState } from "react";
+import type { Profile, UserStatus } from "@/types/db";
+import { isSoundEnabled, setSoundEnabled, sounds } from "@/lib/sounds";
+
+const AVATAR_COLORS = ["#6366f1", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899"];
+
+interface SettingsModalProps {
+  me: Profile;
+  dark: boolean;
+  setDark: (v: boolean) => void;
+  onSaveProfile: (patch: {
+    display_name: string;
+    status: UserStatus;
+    custom_status: string;
+    avatar_color: string;
+  }) => Promise<void>;
+  onSignOut: () => void;
+  onClose: () => void;
+}
+
+type Tab = "account" | "appearance" | "voice" | "notifications" | "keybinds";
+
+export function SettingsModal({
+  me,
+  dark,
+  setDark,
+  onSaveProfile,
+  onSignOut,
+  onClose,
+}: SettingsModalProps) {
+  const [tab, setTab] = useState<Tab>("account");
+  const [name, setName] = useState(me.display_name);
+  const [status, setStatus] = useState<UserStatus>(me.status);
+  const [custom, setCustom] = useState(me.custom_status || "");
+  const [color, setColor] = useState(me.avatar_color);
+  const [soundOn, setSoundOn] = useState(isSoundEnabled());
+  const [saving, setSaving] = useState(false);
+
+  const toggleSounds = () => {
+    const next = !soundOn;
+    setSoundOn(next);
+    setSoundEnabled(next);
+    if (next) sounds.unmute();
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    await onSaveProfile({
+      display_name: name.trim() || me.display_name,
+      status,
+      custom_status: custom.trim(),
+      avatar_color: color,
+    });
+    setSaving(false);
+  };
+
+  const navItem = (id: Tab, label: string, icon: string) => (
+    <button
+      onClick={() => setTab(id)}
+      className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm text-left transition ${
+        tab === id
+          ? "bg-white/10 text-white font-medium"
+          : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200"
+      }`}
+    >
+      <span>{icon}</span>
+      <span>{label}</span>
+    </button>
+  );
+
+  return (
+    <div className="fixed inset-0 z-[90] flex bg-[#111216] text-zinc-100">
+      {/* Left Settings Sidebar */}
+      <aside className="w-60 shrink-0 bg-[#16171d] border-r border-white/[0.06] p-4 flex flex-col">
+        <div className="text-[11px] font-bold uppercase tracking-wider text-zinc-500 px-3 mb-2">
+          Настройки пользователя
+        </div>
+        <div className="space-y-0.5 flex-1">
+          {navItem("account", "Моя учётная запись", "👤")}
+          {navItem("appearance", "Внешний вид", "🎨")}
+          {navItem("voice", "Голос и звуки", "🎧")}
+          {navItem("notifications", "Уведомления", "🔔")}
+          {navItem("keybinds", "Горячие клавиши", "⌨️")}
+        </div>
+        <div className="border-t border-white/[0.06] pt-3">
+          <button
+            onClick={onSignOut}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm text-rose-400 hover:bg-rose-500/10 transition"
+          >
+            <span>↪</span>
+            <span>Выйти из аккаунта</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Settings Content */}
+      <main className="flex-1 overflow-y-auto p-8 md:p-12 relative">
+        <button
+          onClick={onClose}
+          title="Закрыть (Esc)"
+          className="fixed top-6 right-6 w-10 h-10 rounded-full border border-white/15 flex items-center justify-center text-zinc-300 hover:bg-white/10 hover:text-white transition"
+        >
+          ✕
+        </button>
+
+        <div className="max-w-xl">
+          {tab === "account" && (
+            <div className="space-y-5">
+              <h2 className="text-xl font-bold">Моя учётная запись</h2>
+              <div className="bg-[#181920] border border-white/10 rounded-2xl p-5 space-y-4">
+                <div className="flex items-center gap-4">
+                  <div
+                    className="w-16 h-16 rounded-full flex items-center justify-center text-2xl font-bold text-white"
+                    style={{ background: color }}
+                  >
+                    {(name || "U")[0].toUpperCase()}
+                  </div>
+                  <div>
+                    <div className="font-bold text-lg">{name}</div>
+                    <div className="text-xs text-zinc-400">@{me.username}</div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+                    Отображаемое имя
+                  </label>
+                  <input
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+                    Статус
+                  </label>
+                  <select
+                    value={status}
+                    onChange={(e) => setStatus(e.target.value as UserStatus)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+                  >
+                    <option value="online">🟢 В сети</option>
+                    <option value="idle">🟡 Неактивен</option>
+                    <option value="dnd">🔴 Не беспокоить</option>
+                    <option value="invisible">⚫ Невидимка</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+                    Кастомный статус
+                  </label>
+                  <input
+                    value={custom}
+                    onChange={(e) => setCustom(e.target.value)}
+                    placeholder="Чем занимаешься?"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-2">
+                    Цвет аватара
+                  </label>
+                  <div className="flex gap-2">
+                    {AVATAR_COLORS.map((col) => (
+                      <button
+                        key={col}
+                        type="button"
+                        onClick={() => setColor(col)}
+                        className={`w-8 h-8 rounded-full transition ${
+                          color === col ? "ring-2 ring-white scale-110" : ""
+                        }`}
+                        style={{ background: col }}
+                      />
+                    ))}
+                  </div>
+                </div>
+
+                <button
+                  onClick={handleSave}
+                  disabled={saving}
+                  className="px-5 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-sm font-semibold transition"
+                >
+                  {saving ? "Сохранение…" : "Сохранить изменения"}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {tab === "appearance" && (
+            <div className="space-y-5">
+              <h2 className="text-xl font-bold">Внешний вид</h2>
+              <div className="bg-[#181920] border border-white/10 rounded-2xl p-5 flex items-center justify-between">
+                <div>
+                  <div className="font-semibold text-sm">Тема оформления</div>
+                  <div className="text-xs text-zinc-400">
+                    Текущая: {dark ? "Тёмная" : "Светлая"}
+                  </div>
+                </div>
+                <button
+                  onClick={() => setDark(!dark)}
+                  className="px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold"
+                >
+                  Переключить на {dark ? "светлую" : "тёмную"}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {tab === "voice" && (
+            <div className="space-y-5">
+              <h2 className="text-xl font-bold">Голос и звуковые эффекты</h2>
+              <div className="bg-[#181920] border border-white/10 rounded-2xl p-5 space-y-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="font-semibold text-sm">Звуки как в Discord</div>
+                    <div className="text-xs text-zinc-400">
+                      Вход/выход из канала, мут, звук, демонстрация экрана
+                    </div>
+                  </div>
+                  <button
+                    onClick={toggleSounds}
+                    className={`w-12 h-7 rounded-full transition relative ${
+                      soundOn ? "bg-emerald-500" : "bg-zinc-600"
+                    }`}
+                  >
+                    <span
+                      className={`w-5 h-5 rounded-full bg-white absolute top-1 transition-all ${
+                        soundOn ? "left-6" : "left-1"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="border-t border-white/10 pt-4">
+                  <div className="text-xs font-bold uppercase text-zinc-400 mb-2">
+                    Проверить звуки
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button onClick={() => sounds.joinVoice()} className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs">
+                      🔊 Вход в канал
+                    </button>
+                    <button onClick={() => sounds.leaveVoice()} className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs">
+                      📞 Выход
+                    </button>
+                    <button onClick={() => sounds.mute()} className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs">
+                      🔇 Мут
+                    </button>
+                    <button onClick={() => sounds.unmute()} className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs">
+                      🎤 Анмут
+                    </button>
+                    <button onClick={() => sounds.screenShareStart()} className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs">
+                      🖥 Старт демки
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === "notifications" && (
+            <div className="space-y-5">
+              <h2 className="text-xl font-bold">Уведомления</h2>
+              <div className="bg-[#181920] border border-white/10 rounded-2xl p-5 flex items-center justify-between">
+                <div>
+                  <div className="font-semibold text-sm">Звук новых сообщений</div>
+                  <div className="text-xs text-zinc-400">
+                    Короткий сигнал при получении сообщения
+                  </div>
+                </div>
+                <button
+                  onClick={() => sounds.message()}
+                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs"
+                >
+                  Тест
+                </button>
+              </div>
+            </div>
+          )}
+
+          {tab === "keybinds" && (
+            <div className="space-y-5">
+              <h2 className="text-xl font-bold">Горячие клавиши</h2>
+              <div className="bg-[#181920] border border-white/10 rounded-2xl p-5 space-y-2 text-sm">
+                <div className="flex justify-between">
+                  <span className="text-zinc-300">Отправить сообщение</span>
+                  <kbd className="px-2 py-0.5 rounded bg-black/40 border border-white/10 text-xs">Enter</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-zinc-300">Закрыть окно / настройки</span>
+                  <kbd className="px-2 py-0.5 rounded bg-black/40 border border-white/10 text-xs">Esc</kbd>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </main>
+    </div>
+  );
+}

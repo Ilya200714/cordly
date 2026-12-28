@@ -10,6 +10,7 @@ import {
   VideoTrack,
 } from "@livekit/components-react";
 import { Track } from "livekit-client";
+import { sounds } from "@/lib/sounds";
 
 export interface VoiceMemberInfo {
   identity: string;
@@ -56,10 +57,17 @@ export function VoiceStage({
     );
   }, [participants, onMembersChange]);
 
-  const toggleMic = () => localParticipant.setMicrophoneEnabled(!isMicrophoneEnabled);
+  const toggleMic = () => {
+    if (isMicrophoneEnabled) sounds.mute();
+    else sounds.unmute();
+    localParticipant.setMicrophoneEnabled(!isMicrophoneEnabled);
+  };
   const toggleCam = () => localParticipant.setCameraEnabled(!isCameraEnabled);
-  const toggleScreen = () =>
+  const toggleScreen = () => {
+    if (isScreenShareEnabled) sounds.screenShareStop();
+    else sounds.screenShareStart();
     localParticipant.setScreenShareEnabled(!isScreenShareEnabled);
+  };
 
   const gridCols =
     participants.length <= 1
@@ -132,7 +140,11 @@ export function VoiceStage({
           </button>
 
           <button
-            onClick={() => setDeafened(!deafened)}
+            onClick={() => {
+              if (deafened) sounds.undeafen();
+              else sounds.deafen();
+              setDeafened(!deafened);
+            }}
             title="Звук"
             className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg transition ${
               deafened

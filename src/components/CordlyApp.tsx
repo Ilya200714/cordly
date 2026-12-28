@@ -17,6 +17,8 @@ import {
   VoiceStage,
   type VoiceMemberInfo,
 } from "@/components/VoicePanel";
+import { SettingsModal } from "@/components/SettingsModal";
+import { sounds } from "@/lib/sounds";
 
 const EMOJIS = ["😀", "😂", "🔥", "❤️", "🚀", "👍", "👀", "🎉", "😮", "😢", "💯", "✅", "⚡", "🤝", "😎", "🤔", "🧠", "🎮"];
 const QUICK_REACTIONS = ["👍", "❤️", "🔥", "😂", "🚀"];
@@ -92,8 +94,10 @@ export function CordlyApp() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [dms, setDms] = useState<DirectMessage[]>([]);
 
-  // Mode: server vs DM
+  // Mode: server vs DM vs Friends home
   const [mode, setMode] = useState<"server" | "dm">("server");
+  const [friendsTab, setFriendsTab] = useState<"online" | "all">("online");
+  const [friendSearch, setFriendSearch] = useState("");
   const [activeServerId, setActiveServerId] = useState<string | null>(null);
   const [activeChannelId, setActiveChannelId] = useState<string | null>(null);
   const [activeDmUserId, setActiveDmUserId] = useState<string | null>(null);
@@ -273,6 +277,7 @@ export function CordlyApp() {
         },
         async (payload) => {
           const newRow = payload.new as Message;
+          if (newRow.author_id !== session.user.id) sounds.message();
           const { data: author } = await supabase
             .from("profiles")
             .select("*")
@@ -833,13 +838,11 @@ export function CordlyApp() {
       {/* Rail */}
       <nav className={`w-[70px] shrink-0 ${bgRail} flex flex-col items-center py-3 gap-2.5 overflow-y-auto border-r ${borderCol}`}>
         <button
-          title="Личные сообщения"
+          title="Друзья и личные сообщения"
           onClick={() => {
             setMode("dm");
-            if (!activeDmUserId) {
-              const other = profiles.find((p) => p.id !== session.user.id);
-              if (other) setActiveDmUserId(other.id);
-            }
+            setActiveDmUserId(null);
+            setViewVoiceStage(false);
           }}
           className={`w-11 h-11 rounded-2xl flex items-center justify-center text-lg transition-all ${
             mode === "dm"
@@ -999,6 +1002,7 @@ export function CordlyApp() {
                             if (isJoined) {
                               setViewVoiceStage(true);
                             } else {
+                              sounds.joinVoice();
                               setActiveVoiceChannel(c);
                               setViewVoiceStage(true);
                             }
@@ -1073,6 +1077,7 @@ export function CordlyApp() {
             </button>
             <button
               onClick={() => {
+                sounds.leaveVoice();
                 setActiveVoiceChannel(null);
                 setVoiceMembers([]);
                 setViewVoiceStage(false);
@@ -1111,11 +1116,11 @@ export function CordlyApp() {
           </button>
           <div className="flex items-center gap-0.5">
             <button
-              onClick={() => setDark((d) => !d)}
-              title="Тема"
+              onClick={openProfile}
+              title="Настройки"
               className="text-sm p-1.5 rounded-lg hover:bg-white/[0.06]"
             >
-              {dark ? "🌙" : "☀️"}
+              ⚙️
             </button>
             <button
               onClick={handleSignOut}
@@ -1191,6 +1196,93 @@ export function CordlyApp() {
           )}
 
           <section className={`${viewVoiceStage && activeVoiceChannel ? "hidden" : "flex"} flex-1 flex-col min-w-0`}>
+            {mode === "dm" && !activeDmUserId ? (
+              <div className="flex-1 flex flex-col min-h-0">
+                <div className={`px-5 py-3 border-b ${borderCol} flex items-center gap-3 flex-wrap`}>
+                  <span className="font-bold text-sm">👥 Друзья</span>
+                  <div className="h-5 w-px bg-white/10" />
+                  <button
+                    onClick={() => setFriendsTab("online")}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                      friendsTab === "online" ? "bg-white/15 text-white" : "text-zinc-400 hover:bg-white/[0.06]"
+                    }`}
+                  >
+                    В сети
+                  </button>
+                  <button
+                    onClick={() => setFriendsTab("all")}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                      friendsTab === "all" ? "bg-white/15 text-white" : "text-zinc-400 hover:bg-white/[0.06]"
+                    }`}
+                  >
+                    Все
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-5">
+                  <input
+                    value={friendSearch}
+                    onChange={(e) => setFriendSearch(e.target.value)}
+                    placeholder="Поиск"
+                    className="w-full px-3.5 py-2 rounded-xl bg-black/30 border border-white/10 text-sm outline-none focus:border-indigo-500 mb-4"
+                  />
+
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-2">
+                    {friendsTab === "online" ? "В сети" : "Все"} —{" "}
+                    {
+                      profiles.filter((p) => {
+                        if (p.id === session.user.id) return false;
+                        if (friendsTab === "online" && p.status === "invisible") return false;
+                        return p.display_name.toLowerCase().includes(friendSearch.toLowerCase());
+                      }).length
+                    }
+                  </div>
+
+                  <div className="divide-y divide-white/[0.06]">
+                    {profiles
+                      .filter((p) => {
+                        if (p.id === session.user.id) return false;
+                        if (friendsTab === "online" && p.status === "invisible") return false;
+                        return p.display_name.toLowerCase().includes(friendSearch.toLowerCase());
+                      })
+                      .map((p) => (
+                        <div
+                          key={p.id}
+                          className="flex items-center justify-between py-2.5 px-2 rounded-xl hover:bg-white/[0.04] transition"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div
+                              className="w-9 h-9 rounded-full flex items-center justify-center text-sm font-bold text-white shrink-0 relative"
+                              style={{ background: p.avatar_color }}
+                            >
+                              {p.display_name[0]?.toUpperCase()}
+                              <span
+                                className={`w-3 h-3 rounded-full absolute -right-0.5 -bottom-0.5 border-2 border-[#111216] ${
+                                  STATUS_DOT[p.status] ?? "bg-emerald-400"
+                                }`}
+                              />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="font-semibold text-sm truncate">{p.display_name}</div>
+                              <div className="text-xs text-zinc-400 truncate">
+                                {p.custom_status || (p.status === "dnd" ? "Не беспокоить" : p.status === "idle" ? "Неактивен" : "В сети")}
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => setActiveDmUserId(p.id)}
+                            title="Написать сообщение"
+                            className="w-9 h-9 rounded-full bg-white/[0.06] hover:bg-indigo-500 text-zinc-300 hover:text-white flex items-center justify-center transition"
+                          >
+                            💬
+                          </button>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              </div>
+            ) : (
+            <>
             <div className="flex-1 overflow-y-auto p-4 space-y-2">
               {mode === "dm" ? (
                 dms.length === 0 ? (
@@ -1458,6 +1550,8 @@ export function CordlyApp() {
                 </button>
               </div>
             </form>
+            </>
+            )}
           </section>
 
           {/* Members */}
@@ -1580,30 +1674,35 @@ export function CordlyApp() {
         </div>
       )}
 
-      {/* Modal: Profile */}
-      {showProfileModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50" onClick={() => setShowProfileModal(false)}>
-          <div className="w-96 max-w-[92vw] bg-[#1c1d24] text-white rounded-2xl p-6 border border-white/10 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <h3 className="text-lg font-bold mb-3">Профиль</h3>
-            <input value={profName} onChange={(e) => setProfName(e.target.value)} className="w-full px-3.5 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none mb-3" placeholder="Имя" />
-            <select value={profStatus} onChange={(e) => setProfStatus(e.target.value as UserStatus)} className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none mb-3">
-              <option value="online">🟢 В сети</option>
-              <option value="idle">🟡 Неактивен</option>
-              <option value="dnd">🔴 Не беспокоить</option>
-              <option value="invisible">⚫ Невидимка</option>
-            </select>
-            <input value={profCustom} onChange={(e) => setProfCustom(e.target.value)} placeholder="Кастомный статус" className="w-full px-3.5 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none mb-3" />
-            <div className="flex gap-2 mb-4">
-              {AVATAR_COLORS.map((col) => (
-                <button key={col} type="button" onClick={() => setProfColor(col)} className={`w-7 h-7 rounded-full ${profColor === col ? "ring-2 ring-white" : ""}`} style={{ background: col }} />
-              ))}
-            </div>
-            <div className="flex justify-end gap-2">
-              <button onClick={() => setShowProfileModal(false)} className="px-3 py-1.5 text-sm text-zinc-400">Отмена</button>
-              <button onClick={saveProfile} className="px-4 py-1.5 text-sm rounded-xl bg-indigo-500 hover:bg-indigo-400 font-semibold">Сохранить</button>
-            </div>
-          </div>
-        </div>
+      {/* Modal: Full-screen Discord Settings */}
+      {showProfileModal && me && (
+        <SettingsModal
+          me={me}
+          dark={dark}
+          setDark={setDark}
+          onClose={() => setShowProfileModal(false)}
+          onSignOut={handleSignOut}
+          onSaveProfile={async (patch) => {
+            const { data, error } = await supabase
+              .from("profiles")
+              .update(patch)
+              .eq("id", me.id)
+              .select()
+              .single();
+            if (error) {
+              notify(`Ошибка профиля: ${error.message}`);
+              return;
+            }
+            if (data) {
+              setMe(data as Profile);
+              setProfiles((prev) =>
+                prev.map((p) => (p.id === data.id ? (data as Profile) : p))
+              );
+              notify("Настройки сохранены!", "ok");
+            }
+            setShowProfileModal(false);
+          }}
+        />
       )}
     </div>
   );
