@@ -53,6 +53,7 @@ export function VoiceStage({
         identity: p.identity,
         name: p.name || p.identity,
         isSpeaking: p.isSpeaking,
+        isMuted: !p.isMicrophoneEnabled,
       }))
     );
   }, [participants, onMembersChange]);
@@ -86,6 +87,7 @@ export function VoiceStage({
               (t) => t.participant.identity === p.identity
             );
             const initial = (p.name || p.identity || "?")[0].toUpperCase();
+            const avatarUrl = avatarMap?.[p.identity] ?? null;
             return (
               <div
                 key={p.identity}
@@ -96,17 +98,33 @@ export function VoiceStage({
                 } bg-gradient-to-br from-[#23242e] to-[#171820]`}
               >
                 {pTrack ? (
-                  <VideoTrack
-                    trackRef={pTrack}
-                    className="w-full h-full object-contain bg-black"
-                  />
+                  <>
+                    <VideoTrack
+                      trackRef={pTrack}
+                      className="w-full h-full object-contain bg-black"
+                    />
+                    <button
+                      onClick={(e) => {
+                        const tile = e.currentTarget.parentElement;
+                        if (tile && tile.requestFullscreen) tile.requestFullscreen().catch(() => {});
+                      }}
+                      title="На весь экран"
+                      className="absolute right-3 top-3 px-2 py-1 rounded-lg bg-black/60 hover:bg-black/80 text-xs text-white"
+                    >
+                      ⛶
+                    </button>
+                  </>
                 ) : (
                   <div
-                    className={`w-24 h-24 rounded-full flex items-center justify-center text-3xl font-bold text-white shadow-xl bg-gradient-to-br from-indigo-500 to-violet-600 transition-transform ${
+                    className={`w-24 h-24 rounded-full flex items-center justify-center text-3xl font-bold text-white shadow-xl bg-gradient-to-br from-indigo-500 to-violet-600 overflow-hidden transition-transform ${
                       p.isSpeaking ? "scale-105 ring-4 ring-emerald-400/50" : ""
                     }`}
                   >
-                    {initial}
+                    {avatarUrl ? (
+                      <img src={avatarUrl} alt="" className="w-full h-full object-cover" />
+                    ) : (
+                      initial
+                    )}
                   </div>
                 )}
 
@@ -117,6 +135,11 @@ export function VoiceStage({
                     }`}
                   />
                   <span>{p.name || p.identity}</span>
+                  {!p.isMicrophoneEnabled && (
+                    <span className="text-rose-400 text-[11px]" title="Микрофон выключен">
+                      🔇
+                    </span>
+                  )}
                 </div>
               </div>
             );

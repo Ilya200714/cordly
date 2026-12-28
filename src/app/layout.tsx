@@ -5,6 +5,7 @@ import "@livekit/components-styles";
 export const metadata: Metadata = {
   title: "Cordly — Чат и голосовые каналы",
   description: "Multi-user Discord clone powered by Supabase & LiveKit Cloud",
+  manifest: "/manifest.json",
 };
 
 export default function RootLayout({

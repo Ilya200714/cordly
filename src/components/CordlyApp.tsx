@@ -1193,6 +1193,9 @@ export function CordlyApp() {
                   deafened={voiceDeafened}
                   setDeafened={setVoiceDeafened}
                   onMembersChange={setVoiceMembers}
+                  avatarMap={Object.fromEntries(
+                    profiles.map((p) => [p.id, p.avatar_url])
+                  )}
                   onLeave={() => {
                     sounds.leaveVoice();
                     setActiveVoiceChannel(null);
