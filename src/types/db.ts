@@ -15,6 +15,7 @@ export interface Server {
   name: string;
   short: string;
   owner_id: string;
+  invite_code?: string | null;
   created_at: string;
 }
 
@@ -28,12 +29,26 @@ export interface Channel {
   created_at: string;
 }
 
+export type ReactionsMap = Record<string, string[]>;
+
 export interface Message {
   id: string;
   channel_id: string;
   author_id: string;
   content: string;
+  image_url?: string | null;
+  reactions?: ReactionsMap;
   edited: boolean;
   created_at: string;
   profiles?: Profile | null;
+}
+
+export interface DirectMessage {
+  id: string;
+  sender_id: string;
+  receiver_id: string;
+  content: string;
+  image_url?: string | null;
+  reactions?: ReactionsMap;
+  created_at: string;
 }

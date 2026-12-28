@@ -3,17 +3,26 @@
 import { useEffect, useRef, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabase";
-import type { Channel, Message, Profile, Server, UserStatus } from "@/types/db";
+import type {
+  Channel,
+  DirectMessage,
+  Message,
+  Profile,
+  ReactionsMap,
+  Server,
+  UserStatus,
+} from "@/types/db";
 import { VoicePanel } from "@/components/VoicePanel";
 
 const EMOJIS = ["😀", "😂", "🔥", "❤️", "🚀", "👍", "👀", "🎉", "😮", "😢", "💯", "✅", "⚡", "🤝", "😎", "🤔", "🧠", "🎮"];
-const AVATAR_COLORS = ["#5865f2", "#23a55a", "#f0b232", "#f23f43", "#9b59b6", "#1abc9c", "#e67e22"];
+const QUICK_REACTIONS = ["👍", "❤️", "🔥", "😂", "🚀"];
+const AVATAR_COLORS = ["#6366f1", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899"];
 
 const STATUS_DOT: Record<UserStatus, string> = {
-  online: "bg-[#23a55a]",
-  idle: "bg-[#f0b232]",
-  dnd: "bg-[#f23f43]",
-  invisible: "bg-[#80848e]",
+  online: "bg-emerald-400",
+  idle: "bg-amber-400",
+  dnd: "bg-rose-500",
+  invisible: "bg-zinc-500",
 };
 
 function formatTime(iso: string) {
@@ -35,17 +44,17 @@ function renderMarkdown(raw: string) {
   let s = escapeHtml(raw);
   s = s.replace(
     /`([^`]+)`/g,
-    '<code class="bg-black/30 px-1.5 py-0.5 rounded font-mono text-[13px]">$1</code>'
+    '<code class="bg-white/10 px-1.5 py-0.5 rounded-md font-mono text-[13px]">$1</code>'
   );
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
   s = s.replace(
     /@([A-Za-zА-Яа-я0-9_]+)/g,
-    '<span class="bg-[#5865f2]/25 text-[#dee0fc] px-1 rounded font-medium">@$1</span>'
+    '<span class="bg-indigo-500/25 text-indigo-200 px-1 rounded font-medium">@$1</span>'
   );
   s = s.replace(
     /(https?:\/\/[^\s<]+)/g,
-    '<a href="$1" target="_blank" rel="noreferrer" class="text-[#00a8fc] hover:underline">$1</a>'
+    '<a href="$1" target="_blank" rel="noreferrer" class="text-sky-400 hover:underline">$1</a>'
   );
   return s;
 }
@@ -69,7 +78,7 @@ export function CordlyApp() {
   const [showMembers, setShowMembers] = useState(true);
   const [showEmoji, setShowEmoji] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [toastError, setToastError] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ msg: string; kind: "error" | "ok" } | null>(null);
 
   // App data
   const [me, setMe] = useState<Profile | null>(null);
@@ -77,35 +86,42 @@ export function CordlyApp() {
   const [servers, setServers] = useState<Server[]>([]);
   const [channels, setChannels] = useState<Channel[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [dms, setDms] = useState<DirectMessage[]>([]);
 
+  // Mode: server vs DM
+  const [mode, setMode] = useState<"server" | "dm">("server");
   const [activeServerId, setActiveServerId] = useState<string | null>(null);
   const [activeChannelId, setActiveChannelId] = useState<string | null>(null);
+  const [activeDmUserId, setActiveDmUserId] = useState<string | null>(null);
   const [activeVoiceChannel, setActiveVoiceChannel] = useState<Channel | null>(null);
 
+  // Composer
   const [msgText, setMsgText] = useState("");
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [replyText, setReplyText] = useState<string | null>(null);
+  const [uploadingImage, setUploadingImage] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Modals
   const [showServerModal, setShowServerModal] = useState(false);
   const [showChannelModal, setShowChannelModal] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
+  const [showInviteModal, setShowInviteModal] = useState(false);
   const [newServerName, setNewServerName] = useState("");
   const [newChannelName, setNewChannelName] = useState("");
   const [newChannelType, setNewChannelType] = useState<"text" | "voice">("text");
   const [profName, setProfName] = useState("");
   const [profStatus, setProfStatus] = useState<UserStatus>("online");
   const [profCustom, setProfCustom] = useState("");
-  const [profColor, setProfColor] = useState("#5865f2");
+  const [profColor, setProfColor] = useState("#6366f1");
 
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  const showError = (msg: string) => {
-    setToastError(msg);
-    setTimeout(() => setToastError((cur) => (cur === msg ? null : cur)), 6000);
+  const notify = (msg: string, kind: "error" | "ok" = "error") => {
+    setToast({ msg, kind });
+    setTimeout(() => setToast((cur) => (cur?.msg === msg ? null : cur)), 4500);
   };
 
-  // Ensure profile exists in public.profiles (prevents FK error on server creation)
   const ensureProfile = async (s: Session) => {
     const user = s.user;
     const { data: existing } = await supabase
@@ -113,7 +129,6 @@ export function CordlyApp() {
       .select("*")
       .eq("id", user.id)
       .maybeSingle();
-
     if (existing) return existing as Profile;
 
     const fallbackName =
@@ -138,33 +153,32 @@ export function CordlyApp() {
       .single();
 
     if (error) {
-      showError(
-        `Не удалось создать профиль (выполните supabase/schema.sql в SQL Editor): ${error.message}`
-      );
+      notify(`Ошибка профиля: ${error.message}`);
       return null;
     }
     return created as Profile;
   };
 
-  // 1. Auth session listener
+  // 1. Auth
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
       setSession(data.session);
       setAuthReady(true);
     });
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, next) => {
+    const { data: listener } = supabase.auth.onAuthStateChange((_e, next) => {
       setSession(next);
     });
     return () => listener.subscription.unsubscribe();
   }, []);
 
-  // 2. Load initial data
+  // 2. Load initial workspace
   useEffect(() => {
     if (!session?.user) {
       setMe(null);
       setServers([]);
       setChannels([]);
       setMessages([]);
+      setDms([]);
       return;
     }
 
@@ -178,23 +192,35 @@ export function CordlyApp() {
           supabase.from("servers").select("*").order("created_at"),
         ]);
 
-      if (pErr) showError(`Ошибка загрузки профилей: ${pErr.message}`);
-      if (sErr) showError(`Ошибка загрузки серверов: ${sErr.message}`);
+      if (pErr) notify(`Ошибка профилей: ${pErr.message}`);
+      if (sErr) notify(`Ошибка серверов: ${sErr.message}`);
 
       if (allProfiles) setProfiles(allProfiles as Profile[]);
       if (srvList && srvList.length > 0) {
-        setServers(srvList as Server[]);
-        setActiveServerId((prev) => prev ?? srvList[0].id);
+        const list = srvList as Server[];
+        setServers(list);
+
+        // Auto-select server from ?invite=CODE
+        const params = new URLSearchParams(window.location.search);
+        const invite = params.get("invite");
+        if (invite) {
+          const matched = list.find((s) => s.invite_code === invite);
+          if (matched) {
+            setMode("server");
+            setActiveServerId(matched.id);
+            notify(`Вы перешли по приглашению на «${matched.name}»`, "ok");
+            window.history.replaceState({}, "", window.location.pathname);
+            return;
+          }
+        }
+        setActiveServerId((prev) => prev ?? list[0].id);
       }
     })();
   }, [session]);
 
   // 3. Load channels
   useEffect(() => {
-    if (!session?.user || !activeServerId) {
-      setChannels([]);
-      return;
-    }
+    if (!session?.user || !activeServerId || mode !== "server") return;
     (async () => {
       const { data, error } = await supabase
         .from("channels")
@@ -202,17 +228,17 @@ export function CordlyApp() {
         .eq("server_id", activeServerId)
         .order("position")
         .order("created_at");
-      if (error) showError(`Ошибка загрузки каналов: ${error.message}`);
+      if (error) notify(`Ошибка каналов: ${error.message}`);
       const list = (data ?? []) as Channel[];
       setChannels(list);
       const firstText = list.find((c) => c.type === "text");
       setActiveChannelId(firstText ? firstText.id : null);
     })();
-  }, [session, activeServerId]);
+  }, [session, activeServerId, mode]);
 
-  // 4. Messages + Realtime
+  // 4. Channel Messages + Realtime
   useEffect(() => {
-    if (!session?.user || !activeChannelId) {
+    if (!session?.user || !activeChannelId || mode !== "server") {
       setMessages([]);
       return;
     }
@@ -224,7 +250,7 @@ export function CordlyApp() {
         .eq("channel_id", activeChannelId)
         .order("created_at", { ascending: true })
         .limit(150);
-      if (error) showError(`Ошибка загрузки сообщений: ${error.message}`);
+      if (error) notify(`Ошибка сообщений: ${error.message}`);
       setMessages((data ?? []) as Message[]);
     })();
 
@@ -245,10 +271,11 @@ export function CordlyApp() {
             .select("*")
             .eq("id", newRow.author_id)
             .maybeSingle();
-          setMessages((prev) => {
-            if (prev.some((m) => m.id === newRow.id)) return prev;
-            return [...prev, { ...newRow, profiles: author as Profile | null }];
-          });
+          setMessages((prev) =>
+            prev.some((m) => m.id === newRow.id)
+              ? prev
+              : [...prev, { ...newRow, profiles: author as Profile | null }]
+          );
         }
       )
       .on(
@@ -260,11 +287,11 @@ export function CordlyApp() {
           filter: `channel_id=eq.${activeChannelId}`,
         },
         (payload) => {
-          const updated = payload.new as Message;
+          const u = payload.new as Message;
           setMessages((prev) =>
             prev.map((m) =>
-              m.id === updated.id
-                ? { ...m, content: updated.content, edited: updated.edited }
+              m.id === u.id
+                ? { ...m, content: u.content, edited: u.edited, reactions: u.reactions }
                 : m
             )
           );
@@ -288,9 +315,67 @@ export function CordlyApp() {
     return () => {
       supabase.removeChannel(sub);
     };
-  }, [session, activeChannelId]);
+  }, [session, activeChannelId, mode]);
 
-  // 5. Realtime servers & channels
+  // 5. Direct Messages + Realtime
+  useEffect(() => {
+    if (!session?.user || mode !== "dm" || !activeDmUserId) {
+      setDms([]);
+      return;
+    }
+    const myId = session.user.id;
+
+    (async () => {
+      const { data, error } = await supabase
+        .from("direct_messages")
+        .select("*")
+        .or(
+          `and(sender_id.eq.${myId},receiver_id.eq.${activeDmUserId}),and(sender_id.eq.${activeDmUserId},receiver_id.eq.${myId})`
+        )
+        .order("created_at", { ascending: true })
+        .limit(150);
+      if (error) {
+        notify(`DM (выполните supabase/upgrade_v2.sql): ${error.message}`);
+        return;
+      }
+      setDms((data ?? []) as DirectMessage[]);
+    })();
+
+    const sub = supabase
+      .channel(`dm:${myId}:${activeDmUserId}`)
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "direct_messages" },
+        (p) => {
+          const row = p.new as DirectMessage;
+          const isPair =
+            (row.sender_id === myId && row.receiver_id === activeDmUserId) ||
+            (row.sender_id === activeDmUserId && row.receiver_id === myId);
+          if (isPair) {
+            setDms((prev) =>
+              prev.some((m) => m.id === row.id) ? prev : [...prev, row]
+            );
+          }
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "direct_messages" },
+        (p) => {
+          const row = p.new as DirectMessage;
+          setDms((prev) =>
+            prev.map((m) => (m.id === row.id ? { ...m, reactions: row.reactions } : m))
+          );
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(sub);
+    };
+  }, [session, mode, activeDmUserId]);
+
+  // 6. Realtime servers & channels
   useEffect(() => {
     if (!session?.user) return;
     const sub = supabase
@@ -335,7 +420,7 @@ export function CordlyApp() {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length]);
+  }, [messages.length, dms.length]);
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -352,9 +437,7 @@ export function CordlyApp() {
           },
         });
         if (error) throw error;
-        setAuthInfo(
-          "Аккаунт создан! Если включено подтверждение email — проверьте почту, иначе можно сразу войти."
-        );
+        setAuthInfo("Аккаунт создан! Можно входить.");
       } else {
         const { error } = await supabase.auth.signInWithPassword({
           email,
@@ -372,46 +455,35 @@ export function CordlyApp() {
   const handleCreateServer = async () => {
     const name = newServerName.trim();
     if (!name || !session?.user) return;
-
     const myProf = me ?? (await ensureProfile(session));
     if (!myProf) return;
 
+    const code = Math.random().toString(36).slice(2, 10);
     const { data: srv, error } = await supabase
       .from("servers")
       .insert({
         name,
         short: name.slice(0, 2).toUpperCase(),
         owner_id: session.user.id,
+        invite_code: code,
       })
       .select()
       .single();
 
     if (error) {
-      showError(`Не удалось создать сервер: ${error.message}`);
+      notify(`Не удалось создать сервер: ${error.message}`);
       return;
     }
 
     if (srv) {
-      const { error: chErr } = await supabase.from("channels").insert([
-        {
-          server_id: srv.id,
-          name: "general",
-          type: "text",
-          topic: "Общий чат",
-          position: 0,
-        },
-        {
-          server_id: srv.id,
-          name: "Общий голосовой",
-          type: "voice",
-          position: 1,
-        },
+      await supabase.from("channels").insert([
+        { server_id: srv.id, name: "general", type: "text", topic: "Общий чат", position: 0 },
+        { server_id: srv.id, name: "Общий голосовой", type: "voice", position: 1 },
       ]);
-      if (chErr) showError(`Ошибка создания каналов: ${chErr.message}`);
-
       setServers((prev) =>
         prev.some((s) => s.id === srv.id) ? prev : [...prev, srv as Server]
       );
+      setMode("server");
       setActiveServerId(srv.id);
     }
     setNewServerName("");
@@ -421,12 +493,9 @@ export function CordlyApp() {
   const handleDeleteServer = async () => {
     if (!activeServer || !session?.user) return;
     if (activeServer.owner_id !== session.user.id) return;
-    if (!confirm(`Удалить сервер «${activeServer.name}» и все его каналы?`)) return;
-    const { error } = await supabase
-      .from("servers")
-      .delete()
-      .eq("id", activeServer.id);
-    if (error) showError(`Ошибка удаления сервера: ${error.message}`);
+    if (!confirm(`Удалить сервер «${activeServer.name}»?`)) return;
+    const { error } = await supabase.from("servers").delete().eq("id", activeServer.id);
+    if (error) notify(`Ошибка удаления: ${error.message}`);
   };
 
   const handleCreateChannel = async () => {
@@ -442,7 +511,7 @@ export function CordlyApp() {
       .select()
       .single();
     if (error) {
-      showError(`Ошибка создания канала: ${error.message}`);
+      notify(`Ошибка создания канала: ${error.message}`);
       return;
     }
     if (ch) {
@@ -455,17 +524,74 @@ export function CordlyApp() {
     setShowChannelModal(false);
   };
 
+  const uploadChatImage = async (file: File): Promise<string | null> => {
+    if (!session?.user) return null;
+    setUploadingImage(true);
+    try {
+      const ext = file.name.split(".").pop() || "png";
+      const path = `${session.user.id}/${Date.now()}.${ext}`;
+      const { error } = await supabase.storage
+        .from("chat-images")
+        .upload(path, file, { upsert: false });
+      if (error) {
+        notify(`Ошибка загрузки фото (выполните upgrade_v2.sql): ${error.message}`);
+        return null;
+      }
+      const { data } = supabase.storage.from("chat-images").getPublicUrl(path);
+      return data.publicUrl;
+    } finally {
+      setUploadingImage(false);
+    }
+  };
+
+  const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !session?.user) return;
+    e.target.value = "";
+    const url = await uploadChatImage(file);
+    if (!url) return;
+
+    if (mode === "dm" && activeDmUserId) {
+      await supabase.from("direct_messages").insert({
+        sender_id: session.user.id,
+        receiver_id: activeDmUserId,
+        content: "",
+        image_url: url,
+      });
+    } else if (activeChannelId) {
+      await supabase.from("messages").insert({
+        channel_id: activeChannelId,
+        author_id: session.user.id,
+        content: "",
+        image_url: url,
+      });
+    }
+  };
+
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     let text = msgText.trim();
-    if (!text || !activeChannelId || !session?.user) return;
+    if (!text || !session?.user) return;
 
+    if (mode === "dm") {
+      if (!activeDmUserId) return;
+      setMsgText("");
+      const { error } = await supabase.from("direct_messages").insert({
+        sender_id: session.user.id,
+        receiver_id: activeDmUserId,
+        content: text,
+      });
+      if (error) notify(`Ошибка DM: ${error.message}`);
+      return;
+    }
+
+    if (!activeChannelId) return;
     if (editingMsgId) {
       const { error } = await supabase
         .from("messages")
         .update({ content: text, edited: true })
         .eq("id", editingMsgId);
-      if (error) showError(`Ошибка редактирования: ${error.message}`);
+      if (error) notify(`Ошибка редактирования: ${error.message}`);
       setEditingMsgId(null);
       setMsgText("");
       return;
@@ -475,19 +601,47 @@ export function CordlyApp() {
       text = `> ${replyText}\n${text}`;
       setReplyText(null);
     }
-
     setMsgText("");
     const { error } = await supabase.from("messages").insert({
       channel_id: activeChannelId,
       author_id: session.user.id,
       content: text,
     });
-    if (error) showError(`Ошибка отправки сообщения: ${error.message}`);
+    if (error) notify(`Ошибка отправки: ${error.message}`);
+  };
+
+  const toggleReaction = async (
+    target: "message" | "dm",
+    id: string,
+    current: ReactionsMap | undefined,
+    emoji: string
+  ) => {
+    if (!session?.user) return;
+    const myId = session.user.id;
+    const next: ReactionsMap = { ...(current ?? {}) };
+    const arr = [...(next[emoji] ?? [])];
+    const idx = arr.indexOf(myId);
+    if (idx >= 0) arr.splice(idx, 1);
+    else arr.push(myId);
+    if (arr.length) next[emoji] = arr;
+    else delete next[emoji];
+
+    const table = target === "dm" ? "direct_messages" : "messages";
+    const { error } = await supabase.from(table).update({ reactions: next }).eq("id", id);
+    if (error) notify(`Реакции (выполните upgrade_v2.sql): ${error.message}`);
   };
 
   const handleDeleteMessage = async (id: string) => {
     const { error } = await supabase.from("messages").delete().eq("id", id);
-    if (error) showError(`Ошибка удаления: ${error.message}`);
+    if (error) notify(`Ошибка удаления: ${error.message}`);
+  };
+
+  const copyInviteLink = () => {
+    if (!activeServer) return;
+    const code = activeServer.invite_code || activeServer.id.slice(0, 8);
+    const url = `${window.location.origin}/?invite=${code}`;
+    navigator.clipboard.writeText(url);
+    notify("Ссылка-приглашение скопирована!", "ok");
   };
 
   const openProfile = () => {
@@ -513,7 +667,7 @@ export function CordlyApp() {
       .select()
       .single();
     if (error) {
-      showError(`Ошибка сохранения профиля: ${error.message}`);
+      notify(`Ошибка профиля: ${error.message}`);
       return;
     }
     if (data) {
@@ -532,41 +686,44 @@ export function CordlyApp() {
 
   if (!authReady) {
     return (
-      <div className="h-screen flex items-center justify-center bg-[#313338] text-[#949ba4]">
+      <div className="h-screen flex items-center justify-center bg-[#0f1014] text-zinc-400">
         Загрузка Cordly…
       </div>
     );
   }
 
-  // Auth Screen
+  // Modern Auth screen
   if (!session) {
     return (
-      <div className="h-screen flex items-center justify-center bg-[#1e1f22] px-4">
+      <div className="h-screen flex items-center justify-center bg-gradient-to-br from-[#0f1014] via-[#151722] to-[#0f1014] px-4">
         <form
           onSubmit={handleAuthSubmit}
-          className="w-full max-w-md bg-[#313338] rounded-xl p-7 shadow-2xl border border-[#3f4147]"
+          className="w-full max-w-md bg-[#181920]/90 backdrop-blur-xl rounded-2xl p-8 shadow-2xl border border-white/10"
         >
-          <h1 className="text-2xl font-bold text-center mb-1">Cordly</h1>
-          <p className="text-sm text-[#949ba4] text-center mb-6">
-            {isSignUp ? "Создайте аккаунт" : "Войдите в свой аккаунт"}
+          <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-600 mx-auto mb-4 flex items-center justify-center font-black text-xl text-white shadow-lg shadow-indigo-500/30">
+            C
+          </div>
+          <h1 className="text-2xl font-bold text-center text-white mb-1">Cordly</h1>
+          <p className="text-sm text-zinc-400 text-center mb-6">
+            {isSignUp ? "Создайте аккаунт" : "Войдите, чтобы начать общение"}
           </p>
 
           {isSignUp && (
             <div className="mb-3">
-              <label className="block text-xs font-bold uppercase text-[#949ba4] mb-1">
+              <label className="block text-[11px] font-semibold uppercase tracking-wider text-zinc-400 mb-1.5">
                 Имя
               </label>
               <input
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
                 placeholder="Как вас называть?"
-                className="w-full px-3 py-2.5 rounded bg-[#1e1f22] text-sm outline-none focus:ring-2 focus:ring-[#5865f2]"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm text-white outline-none focus:border-indigo-500"
               />
             </div>
           )}
 
           <div className="mb-3">
-            <label className="block text-xs font-bold uppercase text-[#949ba4] mb-1">
+            <label className="block text-[11px] font-semibold uppercase tracking-wider text-zinc-400 mb-1.5">
               Email
             </label>
             <input
@@ -575,12 +732,12 @@ export function CordlyApp() {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@example.com"
-              className="w-full px-3 py-2.5 rounded bg-[#1e1f22] text-sm outline-none focus:ring-2 focus:ring-[#5865f2]"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm text-white outline-none focus:border-indigo-500"
             />
           </div>
 
-          <div className="mb-4">
-            <label className="block text-xs font-bold uppercase text-[#949ba4] mb-1">
+          <div className="mb-5">
+            <label className="block text-[11px] font-semibold uppercase tracking-wider text-zinc-400 mb-1.5">
               Пароль
             </label>
             <input
@@ -590,17 +747,17 @@ export function CordlyApp() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Минимум 6 символов"
-              className="w-full px-3 py-2.5 rounded bg-[#1e1f22] text-sm outline-none focus:ring-2 focus:ring-[#5865f2]"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm text-white outline-none focus:border-indigo-500"
             />
           </div>
 
           {authError && (
-            <div className="mb-3 text-xs text-[#f23f43] bg-[#f23f43]/10 p-2.5 rounded">
+            <div className="mb-3 text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 p-2.5 rounded-xl">
               {authError}
             </div>
           )}
           {authInfo && (
-            <div className="mb-3 text-xs text-[#23a55a] bg-[#23a55a]/10 p-2.5 rounded">
+            <div className="mb-3 text-xs text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 p-2.5 rounded-xl">
               {authInfo}
             </div>
           )}
@@ -608,7 +765,7 @@ export function CordlyApp() {
           <button
             type="submit"
             disabled={authLoading}
-            className="w-full py-2.5 rounded bg-[#5865f2] hover:bg-[#4752c4] font-semibold text-sm disabled:opacity-60"
+            className="w-full py-2.5 rounded-xl bg-gradient-to-r from-indigo-500 to-violet-600 hover:from-indigo-400 hover:to-violet-500 text-white font-semibold text-sm shadow-lg shadow-indigo-500/25 disabled:opacity-60 transition"
           >
             {authLoading ? "Подождите…" : isSignUp ? "Зарегистрироваться" : "Войти"}
           </button>
@@ -620,7 +777,7 @@ export function CordlyApp() {
               setAuthError(null);
               setAuthInfo(null);
             }}
-            className="w-full mt-3 text-xs text-[#949ba4] hover:text-[#f2f3f5]"
+            className="w-full mt-4 text-xs text-zinc-400 hover:text-white transition"
           >
             {isSignUp ? "Уже есть аккаунт? Войти" : "Нет аккаунта? Зарегистрироваться"}
           </button>
@@ -631,132 +788,217 @@ export function CordlyApp() {
 
   const activeServer = servers.find((s) => s.id === activeServerId);
   const activeChannel = channels.find((c) => c.id === activeChannelId);
+  const activeDmUser = profiles.find((p) => p.id === activeDmUserId);
   const textChannels = channels.filter((c) => c.type === "text");
   const voiceChannels = channels.filter((c) => c.type === "voice");
+
   const filteredMessages = searchQuery.trim()
     ? messages.filter((m) =>
         m.content.toLowerCase().includes(searchQuery.toLowerCase())
       )
     : messages;
 
-  const bgMain = dark ? "bg-[#313338] text-[#f2f3f5]" : "bg-white text-[#060607]";
-  const bgSide = dark ? "bg-[#2b2d31]" : "bg-[#f2f3f5]";
-  const bgRail = dark ? "bg-[#1e1f22]" : "bg-[#e3e5e8]";
-  const borderCol = dark ? "border-[#3f4147]" : "border-[#e3e5e8]";
+  const getProfile = (id: string) => profiles.find((p) => p.id === id);
+
+  const bgMain = dark ? "bg-[#111216] text-zinc-100" : "bg-white text-zinc-900";
+  const bgSide = dark ? "bg-[#16171d]" : "bg-zinc-100";
+  const bgRail = dark ? "bg-[#0d0e12]" : "bg-zinc-200";
+  const borderCol = dark ? "border-white/[0.06]" : "border-zinc-200";
 
   return (
     <div className={`flex h-screen w-screen overflow-hidden ${bgMain}`}>
-      {/* Toast error */}
-      {toastError && (
-        <div className="fixed top-4 right-4 z-[100] max-w-md bg-[#f23f43] text-white text-xs font-medium px-4 py-3 rounded-lg shadow-xl flex items-start gap-3">
-          <span>{toastError}</span>
-          <button onClick={() => setToastError(null)} className="font-bold">
+      {/* Toast */}
+      {toast && (
+        <div
+          className={`fixed top-4 right-4 z-[100] max-w-md text-white text-xs font-medium px-4 py-3 rounded-xl shadow-2xl flex items-start gap-3 border ${
+            toast.kind === "ok"
+              ? "bg-emerald-600/95 border-emerald-400/30"
+              : "bg-rose-600/95 border-rose-400/30"
+          }`}
+        >
+          <span>{toast.msg}</span>
+          <button onClick={() => setToast(null)} className="font-bold">
             ✕
           </button>
         </div>
       )}
 
-      {/* Servers rail */}
-      <nav className={`w-[72px] shrink-0 ${bgRail} flex flex-col items-center py-3 gap-2 overflow-y-auto`}>
+      {/* Rail */}
+      <nav className={`w-[70px] shrink-0 ${bgRail} flex flex-col items-center py-3 gap-2.5 overflow-y-auto border-r ${borderCol}`}>
+        <button
+          title="Личные сообщения"
+          onClick={() => {
+            setMode("dm");
+            if (!activeDmUserId) {
+              const other = profiles.find((p) => p.id !== session.user.id);
+              if (other) setActiveDmUserId(other.id);
+            }
+          }}
+          className={`w-11 h-11 rounded-2xl flex items-center justify-center text-lg transition-all ${
+            mode === "dm"
+              ? "bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-lg shadow-indigo-500/30"
+              : dark
+              ? "bg-white/[0.06] text-zinc-300 hover:bg-indigo-500 hover:text-white"
+              : "bg-white text-zinc-700 hover:bg-indigo-500 hover:text-white"
+          }`}
+        >
+          💬
+        </button>
+
+        <div className={`w-7 h-px ${dark ? "bg-white/10" : "bg-zinc-300"}`} />
+
         {servers.map((s) => (
           <button
             key={s.id}
             title={s.name}
-            onClick={() => setActiveServerId(s.id)}
-            className={`w-12 h-12 font-bold text-sm transition-all flex items-center justify-center ${
-              s.id === activeServerId
-                ? "rounded-2xl bg-[#5865f2] text-white"
-                : "rounded-3xl bg-[#313338] text-white hover:rounded-2xl hover:bg-[#5865f2]"
+            onClick={() => {
+              setMode("server");
+              setActiveServerId(s.id);
+            }}
+            className={`w-11 h-11 font-bold text-xs transition-all flex items-center justify-center ${
+              mode === "server" && s.id === activeServerId
+                ? "rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-lg shadow-indigo-500/30"
+                : dark
+                ? "rounded-3xl bg-white/[0.06] text-zinc-200 hover:rounded-2xl hover:bg-indigo-500 hover:text-white"
+                : "rounded-3xl bg-white text-zinc-800 hover:rounded-2xl hover:bg-indigo-500 hover:text-white"
             }`}
           >
             {s.short || s.name.slice(0, 2).toUpperCase()}
           </button>
         ))}
+
         <button
           title="Создать сервер"
           onClick={() => setShowServerModal(true)}
-          className="w-12 h-12 rounded-3xl bg-[#313338] text-[#23a55a] text-2xl hover:rounded-2xl hover:bg-[#23a55a] hover:text-white transition-all"
+          className={`w-11 h-11 rounded-3xl text-emerald-400 text-2xl transition-all flex items-center justify-center hover:rounded-2xl hover:bg-emerald-500 hover:text-white ${
+            dark ? "bg-white/[0.06]" : "bg-white"
+          }`}
         >
           +
         </button>
       </nav>
 
-      {/* Channel sidebar */}
+      {/* Sidebar */}
       <aside
         className={`${
-          mobileMenu ? "fixed left-[72px] inset-y-0 z-40 flex" : "hidden md:flex"
+          mobileMenu ? "fixed left-[70px] inset-y-0 z-40 flex" : "hidden md:flex"
         } w-60 shrink-0 h-full min-h-0 ${bgSide} flex-col border-r ${borderCol}`}
       >
-        <div className={`h-12 shrink-0 px-4 flex items-center justify-between font-bold text-sm border-b ${borderCol}`}>
-          <span className="truncate">{activeServer?.name ?? "Нет серверов"}</span>
-          <div className="flex items-center gap-1">
-            {activeServer && (
+        <div className={`h-13 py-3 shrink-0 px-4 flex items-center justify-between font-bold text-sm border-b ${borderCol}`}>
+          <span className="truncate">
+            {mode === "dm" ? "Личные сообщения" : activeServer?.name ?? "Cordly"}
+          </span>
+          {mode === "server" && activeServer && (
+            <div className="flex items-center gap-1">
+              <button
+                title="Пригласить по ссылке"
+                onClick={() => setShowInviteModal(true)}
+                className="text-zinc-400 hover:text-indigo-400 text-sm px-1"
+              >
+                🔗
+              </button>
               <button
                 title="Создать канал"
                 onClick={() => setShowChannelModal(true)}
-                className="text-[#949ba4] hover:text-white text-lg px-1"
+                className="text-zinc-400 hover:text-white text-lg px-1 leading-none"
               >
                 +
               </button>
-            )}
-            {activeServer && activeServer.owner_id === session.user.id && (
-              <button
-                title="Удалить сервер"
-                onClick={handleDeleteServer}
-                className="text-[#949ba4] hover:text-[#f23f43] text-xs px-1"
-              >
-                🗑
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-4">
-          {textChannels.length > 0 && (
-            <div>
-              <div className="text-[11px] font-bold uppercase text-[#949ba4] px-2 mb-1">
-                Текстовые каналы
-              </div>
-              {textChannels.map((c) => (
+              {activeServer.owner_id === session.user.id && (
                 <button
-                  key={c.id}
-                  onClick={() => {
-                    setActiveChannelId(c.id);
-                    setMobileMenu(false);
-                  }}
-                  className={`w-full flex items-center gap-2 px-2 py-1.5 rounded text-sm text-left mb-0.5 ${
-                    c.id === activeChannelId
-                      ? "bg-[#404249] text-white"
-                      : "text-[#949ba4] hover:bg-[#35373c] hover:text-[#f2f3f5]"
-                  }`}
+                  title="Удалить сервер"
+                  onClick={handleDeleteServer}
+                  className="text-zinc-400 hover:text-rose-400 text-xs px-1"
                 >
-                  <span className="opacity-70">#</span>
-                  <span className="truncate">{c.name}</span>
+                  🗑
                 </button>
-              ))}
+              )}
             </div>
           )}
+        </div>
 
-          {voiceChannels.length > 0 && (
-            <div>
-              <div className="text-[11px] font-bold uppercase text-[#949ba4] px-2 mb-1">
-                Голосовые каналы
-              </div>
-              {voiceChannels.map((c) => (
-                <button
-                  key={c.id}
-                  onClick={() => setActiveVoiceChannel(c)}
-                  className={`w-full flex items-center gap-2 px-2 py-1.5 rounded text-sm text-left mb-0.5 ${
-                    activeVoiceChannel?.id === c.id
-                      ? "bg-[#404249] text-[#23a55a]"
-                      : "text-[#949ba4] hover:bg-[#35373c] hover:text-[#f2f3f5]"
-                  }`}
-                >
-                  <span>🔊</span>
-                  <span className="truncate">{c.name}</span>
-                </button>
-              ))}
+        <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-4">
+          {mode === "dm" ? (
+            <div className="space-y-1">
+              {profiles
+                .filter((p) => p.id !== session.user.id)
+                .map((p) => (
+                  <button
+                    key={p.id}
+                    onClick={() => {
+                      setActiveDmUserId(p.id);
+                      setMobileMenu(false);
+                    }}
+                    className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-sm text-left transition ${
+                      p.id === activeDmUserId
+                        ? "bg-indigo-500/20 text-white"
+                        : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+                    }`}
+                  >
+                    <div
+                      className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 relative"
+                      style={{ background: p.avatar_color }}
+                    >
+                      {p.display_name[0]?.toUpperCase()}
+                      <span
+                        className={`w-2.5 h-2.5 rounded-full absolute -right-0.5 -bottom-0.5 border-2 border-[#16171d] ${
+                          STATUS_DOT[p.status] ?? "bg-emerald-400"
+                        }`}
+                      />
+                    </div>
+                    <span className="truncate">{p.display_name}</span>
+                  </button>
+                ))}
             </div>
+          ) : (
+            <>
+              {textChannels.length > 0 && (
+                <div>
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 px-2 mb-1.5">
+                    Текстовые
+                  </div>
+                  {textChannels.map((c) => (
+                    <button
+                      key={c.id}
+                      onClick={() => {
+                        setActiveChannelId(c.id);
+                        setMobileMenu(false);
+                      }}
+                      className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-sm text-left mb-0.5 transition ${
+                        c.id === activeChannelId
+                          ? "bg-white/10 text-white font-medium"
+                          : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+                      }`}
+                    >
+                      <span className="opacity-60">#</span>
+                      <span className="truncate">{c.name}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {voiceChannels.length > 0 && (
+                <div>
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 px-2 mb-1.5">
+                    Голосовые
+                  </div>
+                  {voiceChannels.map((c) => (
+                    <button
+                      key={c.id}
+                      onClick={() => setActiveVoiceChannel(c)}
+                      className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-sm text-left mb-0.5 transition ${
+                        activeVoiceChannel?.id === c.id
+                          ? "bg-emerald-500/15 text-emerald-400 font-medium"
+                          : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+                      }`}
+                    >
+                      <span>🔊</span>
+                      <span className="truncate">{c.name}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
           )}
         </div>
 
@@ -771,26 +1013,25 @@ export function CordlyApp() {
         )}
 
         {/* User panel */}
-        <div className={`h-[54px] ${dark ? "bg-[#232428]" : "bg-[#ebedef]"} px-2 flex items-center justify-between border-t ${borderCol}`}>
+        <div className={`h-14 shrink-0 ${dark ? "bg-[#0d0e12]" : "bg-zinc-200"} px-2.5 flex items-center justify-between border-t ${borderCol}`}>
           <button
             onClick={openProfile}
-            className="flex items-center gap-2 min-w-0 hover:bg-black/10 p-1 rounded"
-            title="Настройки профиля"
+            className="flex items-center gap-2 min-w-0 hover:bg-white/[0.06] p-1.5 rounded-lg transition"
           >
             <div
               className="w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs text-white shrink-0 relative"
-              style={{ background: me?.avatar_color ?? "#5865f2" }}
+              style={{ background: me?.avatar_color ?? "#6366f1" }}
             >
               {(me?.display_name ?? "U")[0].toUpperCase()}
               <span
-                className={`w-2.5 h-2.5 rounded-full absolute -right-0.5 -bottom-0.5 border-2 border-[#232428] ${
+                className={`w-2.5 h-2.5 rounded-full absolute -right-0.5 -bottom-0.5 border-2 border-[#0d0e12] ${
                   STATUS_DOT[me?.status ?? "online"]
                 }`}
               />
             </div>
             <div className="min-w-0 text-left">
               <div className="text-xs font-semibold truncate">{me?.display_name ?? "User"}</div>
-              <div className="text-[10px] text-[#949ba4] truncate">
+              <div className="text-[10px] text-zinc-400 truncate">
                 {me?.custom_status || "В сети"}
               </div>
             </div>
@@ -798,15 +1039,15 @@ export function CordlyApp() {
           <div className="flex items-center gap-0.5">
             <button
               onClick={() => setDark((d) => !d)}
-              title="Сменить тему"
-              className="text-sm px-1.5 py-1 rounded hover:bg-black/10"
+              title="Тема"
+              className="text-sm p-1.5 rounded-lg hover:bg-white/[0.06]"
             >
               {dark ? "🌙" : "☀️"}
             </button>
             <button
               onClick={handleSignOut}
               title="Выйти"
-              className="text-xs text-[#949ba4] hover:text-[#f23f43] px-1.5 py-1 rounded hover:bg-black/10"
+              className="text-xs text-zinc-400 hover:text-rose-400 p-1.5 rounded-lg hover:bg-white/[0.06]"
             >
               ↪
             </button>
@@ -816,35 +1057,33 @@ export function CordlyApp() {
 
       {/* Main chat */}
       <main className="flex-1 flex flex-col min-w-0">
-        <header className={`h-12 px-4 flex items-center gap-2 border-b ${borderCol} shrink-0`}>
+        <header className={`h-13 py-2.5 shrink-0 px-4 flex items-center gap-2 border-b ${borderCol} ${dark ? "bg-[#111216]/90 backdrop-blur" : "bg-white"}`}>
           <button
             className="md:hidden text-lg mr-1"
             onClick={() => setMobileMenu((v) => !v)}
           >
             ☰
           </button>
-          <span className="text-[#949ba4]">#</span>
+          <span className="text-zinc-500">{mode === "dm" ? "💬" : "#"}</span>
           <span className="font-bold text-sm truncate">
-            {activeChannel?.name ?? "Создайте сервер"}
+            {mode === "dm"
+              ? activeDmUser?.display_name ?? "Выберите собеседника"
+              : activeChannel?.name ?? "Создайте сервер"}
           </span>
-          {activeChannel?.topic && (
-            <span className="hidden sm:inline text-xs text-[#949ba4] truncate ml-2">
-              {activeChannel.topic}
-            </span>
-          )}
           <div className="flex-1" />
-          <input
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Поиск…"
-            className={`hidden sm:block w-36 focus:w-48 transition-all px-2.5 py-1 rounded text-xs outline-none ${
-              dark ? "bg-[#1e1f22]" : "bg-[#e3e5e8]"
-            }`}
-          />
+          {mode === "server" && (
+            <input
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Поиск…"
+              className={`hidden sm:block w-36 focus:w-48 transition-all px-3 py-1 rounded-lg text-xs outline-none border ${
+                dark ? "bg-white/[0.05] border-white/[0.06]" : "bg-zinc-100 border-zinc-200"
+              }`}
+            />
+          )}
           <button
             onClick={() => setShowMembers((v) => !v)}
-            title="Участники"
-            className="px-2 py-1 rounded hover:bg-black/10 text-sm"
+            className="px-2 py-1 rounded-lg hover:bg-white/[0.06] text-sm"
           >
             👥
           </button>
@@ -853,96 +1092,191 @@ export function CordlyApp() {
         <div className="flex-1 flex min-h-0">
           <section className="flex-1 flex flex-col min-w-0">
             <div className="flex-1 overflow-y-auto p-4 space-y-2">
-              {!activeServer && (
-                <div className="text-sm text-[#949ba4] p-6 text-center">
-                  Нажмите <strong>+</strong> на левой панели, чтобы создать первый сервер.
-                </div>
-              )}
-              {activeServer && filteredMessages.length === 0 && (
-                <div className="text-sm text-[#949ba4] p-4">
-                  Сообщений пока нет. Напишите первым!
-                </div>
-              )}
-              {filteredMessages.map((m) => {
-                const author = m.profiles;
-                const isMine = m.author_id === session.user.id;
-                return (
-                  <div
-                    key={m.id}
-                    className="group flex gap-3 px-2 py-1.5 rounded hover:bg-black/10 relative"
-                  >
-                    <div
-                      className="w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm text-white shrink-0 mt-0.5"
-                      style={{ background: author?.avatar_color ?? "#5865f2" }}
-                    >
-                      {(author?.display_name ?? "?")[0].toUpperCase()}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-baseline gap-2">
-                        <span
-                          className="font-semibold text-sm"
-                          style={{ color: author?.avatar_color ?? undefined }}
+              {mode === "dm" ? (
+                dms.length === 0 ? (
+                  <div className="text-sm text-zinc-500 p-6 text-center">
+                    Начните личный диалог!
+                  </div>
+                ) : (
+                  dms.map((m) => {
+                    const author = getProfile(m.sender_id);
+                    const reactEntries = Object.entries(m.reactions ?? {}).filter(
+                      ([, arr]) => arr.length > 0
+                    );
+                    return (
+                      <div key={m.id} className="group flex gap-3 px-2.5 py-1.5 rounded-xl hover:bg-white/[0.04] relative">
+                        <div
+                          className="w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm text-white shrink-0 mt-0.5"
+                          style={{ background: author?.avatar_color ?? "#6366f1" }}
                         >
-                          {author?.display_name ?? "Пользователь"}
-                        </span>
-                        <span className="text-[11px] text-[#6d737a]">
-                          {formatTime(m.created_at)}
-                        </span>
-                        {m.edited && (
-                          <span className="text-[10px] text-[#6d737a]">(ред.)</span>
+                          {(author?.display_name ?? "?")[0].toUpperCase()}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-baseline gap-2">
+                            <span className="font-semibold text-sm" style={{ color: author?.avatar_color }}>
+                              {author?.display_name ?? "Пользователь"}
+                            </span>
+                            <span className="text-[11px] text-zinc-500">{formatTime(m.created_at)}</span>
+                          </div>
+                          {m.content && (
+                            <div
+                              className="text-sm break-words whitespace-pre-wrap"
+                              dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
+                            />
+                          )}
+                          {m.image_url && (
+                            <a href={m.image_url} target="_blank" rel="noreferrer">
+                              <img src={m.image_url} alt="" className="mt-2 max-w-xs max-h-64 rounded-xl border border-white/10" />
+                            </a>
+                          )}
+                          {reactEntries.length > 0 && (
+                            <div className="flex flex-wrap gap-1 mt-1.5">
+                              {reactEntries.map(([em, arr]) => (
+                                <button
+                                  key={em}
+                                  onClick={() => toggleReaction("dm", m.id, m.reactions, em)}
+                                  className={`px-2 py-0.5 rounded-lg text-xs border transition ${
+                                    arr.includes(session.user.id)
+                                      ? "bg-indigo-500/25 border-indigo-400/50 text-white"
+                                      : "bg-white/[0.05] border-white/10 text-zinc-300"
+                                  }`}
+                                >
+                                  {em} {arr.length}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        <div className="opacity-0 group-hover:opacity-100 absolute right-2 -top-2 flex gap-0.5 bg-[#1c1d24] border border-white/10 rounded-lg px-1 py-0.5 text-xs shadow-lg">
+                          {QUICK_REACTIONS.slice(0, 3).map((em) => (
+                            <button
+                              key={em}
+                              onClick={() => toggleReaction("dm", m.id, m.reactions, em)}
+                              className="hover:bg-white/10 rounded px-1"
+                            >
+                              {em}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })
+                )
+              ) : filteredMessages.length === 0 ? (
+                <div className="text-sm text-zinc-500 p-6 text-center">
+                  {activeServer ? "Сообщений пока нет. Напишите первым!" : "Нажмите + слева, чтобы создать сервер."}
+                </div>
+              ) : (
+                filteredMessages.map((m) => {
+                  const author = m.profiles ?? getProfile(m.author_id);
+                  const isMine = m.author_id === session.user.id;
+                  const reactEntries = Object.entries(m.reactions ?? {}).filter(
+                    ([, arr]) => arr.length > 0
+                  );
+                  return (
+                    <div
+                      key={m.id}
+                      className="group flex gap-3 px-2.5 py-1.5 rounded-xl hover:bg-white/[0.04] relative transition"
+                    >
+                      <div
+                        className="w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm text-white shrink-0 mt-0.5"
+                        style={{ background: author?.avatar_color ?? "#6366f1" }}
+                      >
+                        {(author?.display_name ?? "?")[0].toUpperCase()}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-baseline gap-2">
+                          <span className="font-semibold text-sm" style={{ color: author?.avatar_color }}>
+                            {author?.display_name ?? "Пользователь"}
+                          </span>
+                          <span className="text-[11px] text-zinc-500">{formatTime(m.created_at)}</span>
+                          {m.edited && <span className="text-[10px] text-zinc-500">(ред.)</span>}
+                        </div>
+                        {m.content && (
+                          <div
+                            className="text-sm break-words whitespace-pre-wrap leading-relaxed"
+                            dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
+                          />
+                        )}
+                        {m.image_url && (
+                          <a href={m.image_url} target="_blank" rel="noreferrer">
+                            <img
+                              src={m.image_url}
+                              alt=""
+                              className="mt-2 max-w-xs max-h-64 rounded-xl border border-white/10"
+                            />
+                          </a>
+                        )}
+                        {reactEntries.length > 0 && (
+                          <div className="flex flex-wrap gap-1 mt-1.5">
+                            {reactEntries.map(([em, arr]) => (
+                              <button
+                                key={em}
+                                onClick={() => toggleReaction("message", m.id, m.reactions, em)}
+                                className={`px-2 py-0.5 rounded-lg text-xs border transition ${
+                                  arr.includes(session.user.id)
+                                    ? "bg-indigo-500/25 border-indigo-400/50 text-white"
+                                    : "bg-white/[0.05] border-white/10 text-zinc-300"
+                                }`}
+                              >
+                                {em} {arr.length}
+                              </button>
+                            ))}
+                          </div>
                         )}
                       </div>
-                      <div
-                        className="text-sm break-words whitespace-pre-wrap leading-relaxed"
-                        dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
-                      />
-                    </div>
-                    <div className="opacity-0 group-hover:opacity-100 absolute right-2 -top-2 flex gap-1 bg-[#232428] border border-[#3f4147] rounded px-1 py-0.5 text-xs">
-                      <button
-                        title="Ответить"
-                        onClick={() =>
-                          setReplyText(
-                            `${author?.display_name ?? "User"}: ${m.content.slice(0, 60)}`
-                          )
-                        }
-                        className="hover:text-white text-[#949ba4] px-1"
-                      >
-                        ↩
-                      </button>
-                      {isMine && (
-                        <>
+                      <div className="opacity-0 group-hover:opacity-100 absolute right-2 -top-2 flex gap-0.5 bg-[#1c1d24] border border-white/10 rounded-lg px-1 py-0.5 text-xs shadow-lg">
+                        {QUICK_REACTIONS.map((em) => (
                           <button
-                            title="Редактировать"
-                            onClick={() => {
-                              setEditingMsgId(m.id);
-                              setMsgText(m.content);
-                            }}
-                            className="hover:text-white text-[#949ba4] px-1"
+                            key={em}
+                            onClick={() => toggleReaction("message", m.id, m.reactions, em)}
+                            className="hover:bg-white/10 rounded px-1"
                           >
-                            ✏️
+                            {em}
                           </button>
-                          <button
-                            title="Удалить"
-                            onClick={() => handleDeleteMessage(m.id)}
-                            className="hover:text-[#f23f43] text-[#949ba4] px-1"
-                          >
-                            🗑
-                          </button>
-                        </>
-                      )}
+                        ))}
+                        <button
+                          title="Ответить"
+                          onClick={() =>
+                            setReplyText(`${author?.display_name ?? "User"}: ${m.content.slice(0, 60)}`)
+                          }
+                          className="hover:text-white text-zinc-400 px-1"
+                        >
+                          ↩
+                        </button>
+                        {isMine && (
+                          <>
+                            <button
+                              title="Редактировать"
+                              onClick={() => {
+                                setEditingMsgId(m.id);
+                                setMsgText(m.content);
+                              }}
+                              className="hover:text-white text-zinc-400 px-1"
+                            >
+                              ✏️
+                            </button>
+                            <button
+                              title="Удалить"
+                              onClick={() => handleDeleteMessage(m.id)}
+                              className="hover:text-rose-400 text-zinc-400 px-1"
+                            >
+                              🗑
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })
+              )}
               <div ref={bottomRef} />
             </div>
 
             {(replyText || editingMsgId) && (
-              <div className={`px-4 py-1.5 text-xs text-[#949ba4] flex items-center justify-between border-t ${borderCol} ${bgSide}`}>
+              <div className={`px-4 py-1.5 text-xs text-zinc-400 flex items-center justify-between border-t ${borderCol} ${bgSide}`}>
                 <span className="truncate">
-                  {editingMsgId
-                    ? "Редактирование сообщения"
-                    : `Ответ: ${replyText}`}
+                  {editingMsgId ? "Редактирование сообщения" : `Ответ: ${replyText}`}
                 </span>
                 <button
                   onClick={() => {
@@ -957,8 +1291,15 @@ export function CordlyApp() {
             )}
 
             <form onSubmit={handleSendMessage} className="p-4 pt-2 relative">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={handleImagePick}
+              />
               {showEmoji && (
-                <div className="absolute bottom-16 left-4 bg-[#232428] border border-[#3f4147] rounded-xl p-2 grid grid-cols-6 gap-1 shadow-xl z-20">
+                <div className="absolute bottom-16 left-4 bg-[#1c1d24] border border-white/10 rounded-2xl p-2 grid grid-cols-6 gap-1 shadow-2xl z-20">
                   {EMOJIS.map((em) => (
                     <button
                       type="button"
@@ -967,7 +1308,7 @@ export function CordlyApp() {
                         setMsgText((t) => t + em);
                         setShowEmoji(false);
                       }}
-                      className="w-8 h-8 rounded hover:bg-[#35373c] text-lg"
+                      className="w-8 h-8 rounded-lg hover:bg-white/10 text-lg"
                     >
                       {em}
                     </button>
@@ -975,14 +1316,23 @@ export function CordlyApp() {
                 </div>
               )}
               <div
-                className={`flex items-center gap-2 rounded-lg px-3 py-2 ${
-                  dark ? "bg-[#383a40]" : "bg-[#ebedef]"
+                className={`flex items-center gap-2 rounded-2xl px-3.5 py-2 border ${
+                  dark ? "bg-white/[0.05] border-white/[0.07]" : "bg-zinc-100 border-zinc-200"
                 }`}
               >
                 <button
                   type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={uploadingImage}
+                  className="text-lg opacity-75 hover:opacity-100"
+                  title="Прикрепить картинку"
+                >
+                  {uploadingImage ? "⏳" : "📎"}
+                </button>
+                <button
+                  type="button"
                   onClick={() => setShowEmoji((v) => !v)}
-                  className="text-lg opacity-80 hover:opacity-100"
+                  className="text-lg opacity-75 hover:opacity-100"
                   title="Эмодзи"
                 >
                   😊
@@ -990,18 +1340,19 @@ export function CordlyApp() {
                 <input
                   value={msgText}
                   onChange={(e) => setMsgText(e.target.value)}
-                  disabled={!activeChannelId}
                   placeholder={
-                    activeChannel
-                      ? `Написать в #${activeChannel.name} (**жирный**, *курсив*, \`код\`, @имя)`
+                    mode === "dm"
+                      ? `Написать @${activeDmUser?.display_name ?? ""}`
+                      : activeChannel
+                      ? `Написать в #${activeChannel.name}`
                       : "Выберите канал"
                   }
-                  className="flex-1 bg-transparent outline-none text-sm placeholder:text-[#6d737a]"
+                  className="flex-1 bg-transparent outline-none text-sm placeholder:text-zinc-500"
                 />
                 <button
                   type="submit"
-                  disabled={!activeChannelId || !msgText.trim()}
-                  className="bg-[#5865f2] hover:bg-[#4752c4] disabled:opacity-40 text-white text-xs font-semibold px-3 py-1.5 rounded"
+                  disabled={!msgText.trim()}
+                  className="bg-gradient-to-r from-indigo-500 to-violet-600 hover:from-indigo-400 hover:to-violet-500 disabled:opacity-40 text-white text-xs font-semibold px-4 py-1.5 rounded-xl transition"
                 >
                   {editingMsgId ? "Сохранить" : "Отправить"}
                 </button>
@@ -1012,14 +1363,20 @@ export function CordlyApp() {
           {/* Members */}
           {showMembers && (
             <aside className={`hidden md:block w-52 shrink-0 ${bgSide} p-3 overflow-y-auto border-l ${borderCol}`}>
-              <div className="text-[11px] font-bold uppercase text-[#949ba4] mb-2">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 mb-2">
                 Участники — {profiles.length}
               </div>
               <div className="space-y-1">
                 {profiles.map((p) => (
-                  <div
+                  <button
                     key={p.id}
-                    className="flex items-center gap-2.5 p-1.5 rounded hover:bg-black/10"
+                    onClick={() => {
+                      if (p.id !== session.user.id) {
+                        setMode("dm");
+                        setActiveDmUserId(p.id);
+                      }
+                    }}
+                    className="w-full flex items-center gap-2.5 p-1.5 rounded-xl hover:bg-white/[0.05] text-left transition"
                   >
                     <div
                       className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 relative"
@@ -1027,20 +1384,18 @@ export function CordlyApp() {
                     >
                       {p.display_name[0]?.toUpperCase()}
                       <span
-                        className={`w-2.5 h-2.5 rounded-full absolute -right-0.5 -bottom-0.5 border-2 border-[#2b2d31] ${
-                          STATUS_DOT[p.status] ?? "bg-[#23a55a]"
+                        className={`w-2.5 h-2.5 rounded-full absolute -right-0.5 -bottom-0.5 border-2 border-[#16171d] ${
+                          STATUS_DOT[p.status] ?? "bg-emerald-400"
                         }`}
                       />
                     </div>
                     <div className="min-w-0">
                       <div className="text-sm truncate">{p.display_name}</div>
                       {p.custom_status && (
-                        <div className="text-[10px] text-[#949ba4] truncate">
-                          {p.custom_status}
-                        </div>
+                        <div className="text-[10px] text-zinc-500 truncate">{p.custom_status}</div>
                       )}
                     </div>
-                  </div>
+                  </button>
                 ))}
               </div>
             </aside>
@@ -1048,37 +1403,50 @@ export function CordlyApp() {
         </div>
       </main>
 
-      {/* Modal: Create Server */}
-      {showServerModal && (
+      {/* Modal: Invite */}
+      {showInviteModal && activeServer && (
         <div
-          className="fixed inset-0 bg-black/60 flex items-center justify-center z-50"
-          onClick={() => setShowServerModal(false)}
+          className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50"
+          onClick={() => setShowInviteModal(false)}
         >
           <div
-            className="w-96 max-w-[92vw] bg-[#313338] text-white rounded-xl p-5 border border-[#3f4147]"
+            className="w-96 max-w-[92vw] bg-[#1c1d24] text-white rounded-2xl p-6 border border-white/10 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
+            <h3 className="text-lg font-bold mb-2">Пригласить на {activeServer.name}</h3>
+            <p className="text-xs text-zinc-400 mb-4">Отправьте эту ссылку другу:</p>
+            <div className="flex gap-2">
+              <input
+                readOnly
+                value={`${typeof window !== "undefined" ? window.location.origin : ""}/?invite=${activeServer.invite_code || activeServer.id.slice(0, 8)}`}
+                className="flex-1 px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-xs outline-none"
+              />
+              <button
+                onClick={copyInviteLink}
+                className="px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold"
+              >
+                Копировать
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Create Server */}
+      {showServerModal && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50" onClick={() => setShowServerModal(false)}>
+          <div className="w-96 max-w-[92vw] bg-[#1c1d24] text-white rounded-2xl p-6 border border-white/10 shadow-2xl" onClick={(e) => e.stopPropagation()}>
             <h3 className="text-lg font-bold mb-3">Создать сервер</h3>
             <input
               value={newServerName}
               onChange={(e) => setNewServerName(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && handleCreateServer()}
               placeholder="Название сервера"
-              className="w-full px-3 py-2 rounded bg-[#1e1f22] text-sm outline-none mb-4"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none mb-4"
             />
             <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setShowServerModal(false)}
-                className="px-3 py-1.5 text-sm text-[#949ba4]"
-              >
-                Отмена
-              </button>
-              <button
-                onClick={handleCreateServer}
-                className="px-4 py-1.5 text-sm rounded bg-[#5865f2] hover:bg-[#4752c4] font-semibold"
-              >
-                Создать
-              </button>
+              <button onClick={() => setShowServerModal(false)} className="px-3 py-1.5 text-sm text-zinc-400">Отмена</button>
+              <button onClick={handleCreateServer} className="px-4 py-1.5 text-sm rounded-xl bg-indigo-500 hover:bg-indigo-400 font-semibold">Создать</button>
             </div>
           </div>
         </div>
@@ -1086,19 +1454,13 @@ export function CordlyApp() {
 
       {/* Modal: Create Channel */}
       {showChannelModal && (
-        <div
-          className="fixed inset-0 bg-black/60 flex items-center justify-center z-50"
-          onClick={() => setShowChannelModal(false)}
-        >
-          <div
-            className="w-96 max-w-[92vw] bg-[#313338] text-white rounded-xl p-5 border border-[#3f4147]"
-            onClick={(e) => e.stopPropagation()}
-          >
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50" onClick={() => setShowChannelModal(false)}>
+          <div className="w-96 max-w-[92vw] bg-[#1c1d24] text-white rounded-2xl p-6 border border-white/10 shadow-2xl" onClick={(e) => e.stopPropagation()}>
             <h3 className="text-lg font-bold mb-3">Создать канал</h3>
             <select
               value={newChannelType}
               onChange={(e) => setNewChannelType(e.target.value as "text" | "voice")}
-              className="w-full px-3 py-2 rounded bg-[#1e1f22] text-sm outline-none mb-3"
+              className="w-full px-3 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none mb-3"
             >
               <option value="text"># Текстовый</option>
               <option value="voice">🔊 Голосовой</option>
@@ -1108,21 +1470,11 @@ export function CordlyApp() {
               onChange={(e) => setNewChannelName(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && handleCreateChannel()}
               placeholder="Название канала"
-              className="w-full px-3 py-2 rounded bg-[#1e1f22] text-sm outline-none mb-4"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none mb-4"
             />
             <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setShowChannelModal(false)}
-                className="px-3 py-1.5 text-sm text-[#949ba4]"
-              >
-                Отмена
-              </button>
-              <button
-                onClick={handleCreateChannel}
-                className="px-4 py-1.5 text-sm rounded bg-[#5865f2] hover:bg-[#4752c4] font-semibold"
-              >
-                Создать
-              </button>
+              <button onClick={() => setShowChannelModal(false)} className="px-3 py-1.5 text-sm text-zinc-400">Отмена</button>
+              <button onClick={handleCreateChannel} className="px-4 py-1.5 text-sm rounded-xl bg-indigo-500 hover:bg-indigo-400 font-semibold">Создать</button>
             </div>
           </div>
         </div>
@@ -1130,74 +1482,25 @@ export function CordlyApp() {
 
       {/* Modal: Profile */}
       {showProfileModal && (
-        <div
-          className="fixed inset-0 bg-black/60 flex items-center justify-center z-50"
-          onClick={() => setShowProfileModal(false)}
-        >
-          <div
-            className="w-96 max-w-[92vw] bg-[#313338] text-white rounded-xl p-5 border border-[#3f4147]"
-            onClick={(e) => e.stopPropagation()}
-          >
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50" onClick={() => setShowProfileModal(false)}>
+          <div className="w-96 max-w-[92vw] bg-[#1c1d24] text-white rounded-2xl p-6 border border-white/10 shadow-2xl" onClick={(e) => e.stopPropagation()}>
             <h3 className="text-lg font-bold mb-3">Профиль</h3>
-            <label className="block text-xs font-bold uppercase text-[#949ba4] mb-1">
-              Имя
-            </label>
-            <input
-              value={profName}
-              onChange={(e) => setProfName(e.target.value)}
-              className="w-full px-3 py-2 rounded bg-[#1e1f22] text-sm outline-none mb-3"
-            />
-            <label className="block text-xs font-bold uppercase text-[#949ba4] mb-1">
-              Статус
-            </label>
-            <select
-              value={profStatus}
-              onChange={(e) => setProfStatus(e.target.value as UserStatus)}
-              className="w-full px-3 py-2 rounded bg-[#1e1f22] text-sm outline-none mb-3"
-            >
+            <input value={profName} onChange={(e) => setProfName(e.target.value)} className="w-full px-3.5 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none mb-3" placeholder="Имя" />
+            <select value={profStatus} onChange={(e) => setProfStatus(e.target.value as UserStatus)} className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none mb-3">
               <option value="online">🟢 В сети</option>
               <option value="idle">🟡 Неактивен</option>
               <option value="dnd">🔴 Не беспокоить</option>
               <option value="invisible">⚫ Невидимка</option>
             </select>
-            <label className="block text-xs font-bold uppercase text-[#949ba4] mb-1">
-              Кастомный статус
-            </label>
-            <input
-              value={profCustom}
-              onChange={(e) => setProfCustom(e.target.value)}
-              placeholder="Чем занимаешься?"
-              className="w-full px-3 py-2 rounded bg-[#1e1f22] text-sm outline-none mb-3"
-            />
-            <label className="block text-xs font-bold uppercase text-[#949ba4] mb-1">
-              Цвет аватара
-            </label>
+            <input value={profCustom} onChange={(e) => setProfCustom(e.target.value)} placeholder="Кастомный статус" className="w-full px-3.5 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none mb-3" />
             <div className="flex gap-2 mb-4">
               {AVATAR_COLORS.map((col) => (
-                <button
-                  key={col}
-                  type="button"
-                  onClick={() => setProfColor(col)}
-                  className={`w-7 h-7 rounded-full ${
-                    profColor === col ? "ring-2 ring-white" : ""
-                  }`}
-                  style={{ background: col }}
-                />
+                <button key={col} type="button" onClick={() => setProfColor(col)} className={`w-7 h-7 rounded-full ${profColor === col ? "ring-2 ring-white" : ""}`} style={{ background: col }} />
               ))}
             </div>
             <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setShowProfileModal(false)}
-                className="px-3 py-1.5 text-sm text-[#949ba4]"
-              >
-                Отмена
-              </button>
-              <button
-                onClick={saveProfile}
-                className="px-4 py-1.5 text-sm rounded bg-[#5865f2] hover:bg-[#4752c4] font-semibold"
-              >
-                Сохранить
-              </button>
+              <button onClick={() => setShowProfileModal(false)} className="px-3 py-1.5 text-sm text-zinc-400">Отмена</button>
+              <button onClick={saveProfile} className="px-4 py-1.5 text-sm rounded-xl bg-indigo-500 hover:bg-indigo-400 font-semibold">Сохранить</button>
             </div>
           </div>
         </div>
