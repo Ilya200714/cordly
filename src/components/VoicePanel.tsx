@@ -6,7 +6,10 @@ import {
   RoomAudioRenderer,
   useParticipants,
   useLocalParticipant,
+  useTracks,
+  VideoTrack,
 } from "@livekit/components-react";
+import { Track } from "livekit-client";
 
 interface VoicePanelProps {
   roomName: string;
@@ -24,11 +27,28 @@ function VoiceRoomInner({
   onLeave: () => void;
 }) {
   const participants = useParticipants();
-  const { localParticipant, isMicrophoneEnabled } = useLocalParticipant();
+  const {
+    localParticipant,
+    isMicrophoneEnabled,
+    isCameraEnabled,
+    isScreenShareEnabled,
+  } = useLocalParticipant();
   const [deafened, setDeafened] = useState(false);
+
+  const screenTracks = useTracks([Track.Source.ScreenShare], {
+    onlySubscribed: false,
+  });
 
   const toggleMic = async () => {
     await localParticipant.setMicrophoneEnabled(!isMicrophoneEnabled);
+  };
+
+  const toggleCam = async () => {
+    await localParticipant.setCameraEnabled(!isCameraEnabled);
+  };
+
+  const toggleScreen = async () => {
+    await localParticipant.setScreenShareEnabled(!isScreenShareEnabled);
   };
 
   return (
@@ -40,7 +60,7 @@ function VoiceRoomInner({
           </div>
           <div className="text-[#949ba4] truncate">{channelTitle}</div>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-0.5">
           <button
             onClick={toggleMic}
             title={isMicrophoneEnabled ? "Выключить микрофон" : "Включить микрофон"}
@@ -60,6 +80,24 @@ function VoiceRoomInner({
             🎧
           </button>
           <button
+            onClick={toggleCam}
+            title="Камера"
+            className={`w-7 h-7 rounded flex items-center justify-center hover:bg-[#35373c] ${
+              isCameraEnabled ? "text-[#23a55a]" : "text-[#949ba4]"
+            }`}
+          >
+            📷
+          </button>
+          <button
+            onClick={toggleScreen}
+            title="Демонстрация экрана"
+            className={`w-7 h-7 rounded flex items-center justify-center hover:bg-[#35373c] ${
+              isScreenShareEnabled ? "text-[#23a55a]" : "text-[#949ba4]"
+            }`}
+          >
+            🖥
+          </button>
+          <button
             onClick={onLeave}
             title="Отключиться"
             className="w-7 h-7 rounded flex items-center justify-center text-[#f23f43] hover:bg-[#35373c]"
@@ -69,6 +107,12 @@ function VoiceRoomInner({
         </div>
       </div>
 
+      {screenTracks.length > 0 && (
+        <div className="mb-2 rounded overflow-hidden border border-[#3f4147] bg-black">
+          <VideoTrack trackRef={screenTracks[0]} className="w-full h-28 object-contain" />
+        </div>
+      )}
+
       <div className="space-y-1 max-h-24 overflow-y-auto">
         {participants.map((p) => (
           <div
@@ -77,12 +121,12 @@ function VoiceRoomInner({
           >
             <span
               className={`w-2 h-2 rounded-full ${
-                p.isSpeaking ? "bg-[#23a55a] ring-2 ring-[#23a55a]/40" : "bg-[#6d737a]"
+                p.isSpeaking
+                  ? "bg-[#23a55a] ring-2 ring-[#23a55a]/40"
+                  : "bg-[#6d737a]"
               }`}
             />
-            <span className="truncate text-[#f2f3f5]">
-              {p.name || p.identity}
-            </span>
+            <span className="truncate text-[#f2f3f5]">{p.name || p.identity}</span>
           </div>
         ))}
       </div>
@@ -114,13 +158,15 @@ export function VoicePanel({
         });
         const res = await fetch(`/api/livekit/token?${params.toString()}`);
         const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "Ошибка получения токена LiveKit");
+        if (!res.ok)
+          throw new Error(data.error || "Ошибка получения токена LiveKit");
         if (active) {
           setToken(data.token);
           setWsUrl(data.wsUrl);
         }
       } catch (e) {
-        if (active) setError(e instanceof Error ? e.message : "Ошибка LiveKit");
+        if (active)
+          setError(e instanceof Error ? e.message : "Ошибка LiveKit");
       }
     })();
     return () => {
