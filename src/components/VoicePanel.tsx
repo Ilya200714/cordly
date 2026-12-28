@@ -16,12 +16,14 @@ export interface VoiceMemberInfo {
   identity: string;
   name: string;
   isSpeaking: boolean;
+  isMuted?: boolean;
 }
 
 interface VoiceStageProps {
   channelTitle: string;
   onLeave: () => void;
   onMembersChange?: (members: VoiceMemberInfo[]) => void;
+  avatarMap?: Record<string, string | null | undefined>;
   deafened: boolean;
   setDeafened: (v: boolean) => void;
 }
@@ -30,6 +32,7 @@ export function VoiceStage({
   channelTitle,
   onLeave,
   onMembersChange,
+  avatarMap,
   deafened,
   setDeafened,
 }: VoiceStageProps) {
@@ -79,7 +82,6 @@ export function VoiceStage({
 
   return (
     <div className="flex-1 flex flex-col bg-[#0b0c10] relative overflow-hidden">
-      {/* Main stage grid */}
       <div className="flex-1 flex items-center justify-center p-6 overflow-y-auto">
         <div className={`grid ${gridCols} gap-4 w-full mx-auto`}>
           {participants.map((p) => {
@@ -106,7 +108,9 @@ export function VoiceStage({
                     <button
                       onClick={(e) => {
                         const tile = e.currentTarget.parentElement;
-                        if (tile && tile.requestFullscreen) tile.requestFullscreen().catch(() => {});
+                        if (tile && tile.requestFullscreen) {
+                          tile.requestFullscreen().catch(() => {});
+                        }
                       }}
                       title="На весь экран"
                       className="absolute right-3 top-3 px-2 py-1 rounded-lg bg-black/60 hover:bg-black/80 text-xs text-white"
@@ -147,7 +151,6 @@ export function VoiceStage({
         </div>
       </div>
 
-      {/* Bottom floating controls pill (Discord style) */}
       <div className="shrink-0 pb-6 flex justify-center px-4">
         <div className="flex items-center gap-2 bg-[#1c1d24]/95 backdrop-blur-xl border border-white/10 rounded-2xl px-3 py-2 shadow-2xl">
           <button
