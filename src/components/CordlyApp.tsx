@@ -1159,7 +1159,7 @@ export function CordlyApp() {
                   : "hover:bg-white/[0.06] text-zinc-300"
               }`}
             >
-              🎧
+              {voiceDeafened ? "🔕" : "🎧"}
             </button>
             <button
               onClick={openProfile}

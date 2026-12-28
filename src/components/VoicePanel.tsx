@@ -171,14 +171,14 @@ export function VoiceStage({
               else sounds.deafen();
               setDeafened(!deafened);
             }}
-            title="Звук"
+            title={deafened ? "Включить звук" : "Выключить звук"}
             className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg transition ${
               deafened
                 ? "bg-rose-500/20 text-rose-400 hover:bg-rose-500/30"
                 : "bg-white/[0.08] hover:bg-white/[0.15] text-white"
             }`}
           >
-            🎧
+            {deafened ? "🔕" : "🎧"}
           </button>
 
           <button
