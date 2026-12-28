@@ -1123,11 +1123,38 @@ export function CordlyApp() {
               </div>
             </div>
           </button>
-          <div className="flex items-center gap-0.5">
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              onClick={() => {
+                if (voiceDeafened) {
+                  sounds.unmute();
+                  setVoiceDeafened(false);
+                } else {
+                  sounds.mute();
+                }
+              }}
+              title="Микрофон"
+              className="text-sm p-1.5 rounded-lg hover:bg-white/[0.06] text-zinc-300"
+            >
+              🎤
+            </button>
+            <button
+              onClick={() => {
+                if (voiceDeafened) sounds.undeafen();
+                else sounds.deafen();
+                setVoiceDeafened((v) => !v);
+              }}
+              title="Звук"
+              className={`text-sm p-1.5 rounded-lg hover:bg-white/[0.06] ${
+                voiceDeafened ? "text-rose-400" : "text-zinc-300"
+              }`}
+            >
+              🎧
+            </button>
             <button
               onClick={openProfile}
               title="Настройки"
-              className="text-sm p-1.5 rounded-lg hover:bg-white/[0.06]"
+              className="text-sm p-1.5 rounded-lg hover:bg-white/[0.06] text-zinc-300"
             >
               ⚙️
             </button>
