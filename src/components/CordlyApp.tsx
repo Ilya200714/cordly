@@ -104,6 +104,7 @@ export function CordlyApp() {
   const [activeVoiceChannel, setActiveVoiceChannel] = useState<Channel | null>(null);
   const [voiceMembers, setVoiceMembers] = useState<VoiceMemberInfo[]>([]);
   const [voiceDeafened, setVoiceDeafened] = useState(false);
+  const [voiceMuted, setVoiceMuted] = useState(false);
   const [viewVoiceStage, setViewVoiceStage] = useState(false);
 
   // Composer
@@ -1126,27 +1127,36 @@ export function CordlyApp() {
           <div className="flex items-center gap-0.5 shrink-0">
             <button
               onClick={() => {
-                if (voiceDeafened) {
-                  sounds.unmute();
-                  setVoiceDeafened(false);
-                } else {
-                  sounds.mute();
-                }
+                const next = !voiceMuted;
+                setVoiceMuted(next);
+                if (next) sounds.mute();
+                else sounds.unmute();
               }}
-              title="Микрофон"
-              className="text-sm p-1.5 rounded-lg hover:bg-white/[0.06] text-zinc-300"
+              title={voiceMuted ? "Включить микрофон" : "Выключить микрофон"}
+              className={`text-sm p-1.5 rounded-lg transition active:scale-90 ${
+                voiceMuted
+                  ? "bg-rose-500/20 text-rose-400 hover:bg-rose-500/30"
+                  : "hover:bg-white/[0.06] text-zinc-300"
+              }`}
             >
-              🎤
+              {voiceMuted ? "🔇" : "🎤"}
             </button>
             <button
               onClick={() => {
-                if (voiceDeafened) sounds.undeafen();
-                else sounds.deafen();
-                setVoiceDeafened((v) => !v);
+                const next = !voiceDeafened;
+                setVoiceDeafened(next);
+                if (next) {
+                  setVoiceMuted(true);
+                  sounds.deafen();
+                } else {
+                  sounds.undeafen();
+                }
               }}
-              title="Звук"
-              className={`text-sm p-1.5 rounded-lg hover:bg-white/[0.06] ${
-                voiceDeafened ? "text-rose-400" : "text-zinc-300"
+              title={voiceDeafened ? "Включить звук" : "Выключить звук"}
+              className={`text-sm p-1.5 rounded-lg transition active:scale-90 ${
+                voiceDeafened
+                  ? "bg-rose-500/20 text-rose-400 hover:bg-rose-500/30"
+                  : "hover:bg-white/[0.06] text-zinc-300"
               }`}
             >
               🎧
@@ -1154,7 +1164,7 @@ export function CordlyApp() {
             <button
               onClick={openProfile}
               title="Настройки"
-              className="text-sm p-1.5 rounded-lg hover:bg-white/[0.06] text-zinc-300"
+              className="text-sm p-1.5 rounded-lg hover:bg-white/[0.06] text-zinc-300 transition active:scale-90"
             >
               ⚙️
             </button>
