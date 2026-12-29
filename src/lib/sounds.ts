@@ -249,3 +249,103 @@ export const sounds = {
     setTimeout(() => stopOutgoingRing(), 5000);
   },
 };
+
+// ---------------- Звуковая доска (мемные звуки всем в голосовом) ----------------
+export const SOUNDBOARD_PRESETS: { id: string; label: string; icon: string }[] = [
+  { id: "airhorn", label: "Клаксон", icon: "📯" },
+  { id: "tada", label: "Та-дам!", icon: "🎉" },
+  { id: "drumroll", label: "Барабанная дробь", icon: "🥁" },
+  { id: "sad", label: "Грустный тромбон", icon: "😢" },
+  { id: "pop", label: "Поп!", icon: "💥" },
+  { id: "applause", label: "Аплодисменты", icon: "👏" },
+];
+
+/** Синтезирует звук звуковой доски в переданный узел (MediaStreamDestination) */
+export function playSoundboardSound(
+  kind: string,
+  ctx: AudioContext,
+  dest: AudioNode
+) {
+  const now = ctx.currentTime;
+  const tone = (
+    freq: number,
+    start: number,
+    dur: number,
+    type: OscillatorType,
+    vol: number,
+    slideTo?: number
+  ) => {
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, start);
+    if (slideTo)
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), start + dur);
+    g.gain.setValueAtTime(0.0001, start);
+    g.gain.linearRampToValueAtTime(vol, start + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+    osc.connect(g);
+    g.connect(dest);
+    osc.start(start);
+    osc.stop(start + dur + 0.05);
+  };
+  const noise = (start: number, dur: number, vol: number, freq = 1800) => {
+    const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const f = ctx.createBiquadFilter();
+    f.type = "bandpass";
+    f.frequency.value = freq;
+    f.Q.value = 0.8;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(vol, start);
+    g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+    src.connect(f);
+    f.connect(g);
+    g.connect(dest);
+    src.start(start);
+  };
+
+  switch (kind) {
+    case "airhorn":
+      tone(466, now, 0.55, "sawtooth", 0.35);
+      tone(466, now, 0.55, "square", 0.18);
+      tone(466, now + 0.65, 0.7, "sawtooth", 0.35);
+      tone(466, now + 0.65, 0.7, "square", 0.18);
+      break;
+    case "tada":
+      [523.25, 659.25, 783.99, 1046.5].forEach((f, i) =>
+        tone(f, now + i * 0.13, 0.5, "triangle", 0.3)
+      );
+      tone(1318.5, now + 0.55, 0.8, "sine", 0.25);
+      break;
+    case "drumroll": {
+      for (let i = 0; i < 22; i++) {
+        noise(now + i * 0.09, 0.07, 0.08 + i * 0.012, 900);
+      }
+      noise(now + 2.05, 0.5, 0.4, 3200);
+      tone(180, now + 2.05, 0.45, "sine", 0.3, 60);
+      break;
+    }
+    case "sad":
+      tone(392, now, 0.45, "sawtooth", 0.22, 370);
+      tone(370, now + 0.5, 0.45, "sawtooth", 0.22, 349);
+      tone(349, now + 1.0, 0.45, "sawtooth", 0.22, 330);
+      tone(311, now + 1.5, 1.1, "sawtooth", 0.24, 294);
+      break;
+    case "pop":
+      tone(300, now, 0.16, "sine", 0.5, 900);
+      noise(now, 0.08, 0.25, 2500);
+      break;
+    case "applause":
+      for (let i = 0; i < 40; i++) {
+        noise(now + Math.random() * 1.6, 0.05, 0.12, 1400 + Math.random() * 1200);
+      }
+      break;
+    default:
+      tone(660, now, 0.2, "sine", 0.25);
+  }
+}

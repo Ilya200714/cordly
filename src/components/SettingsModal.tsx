@@ -4,6 +4,12 @@ import { useEffect, useRef, useState } from "react";
 import type { Profile, UserStatus } from "@/types/db";
 import { supabase } from "@/lib/supabase";
 import { isSoundEnabled, setSoundEnabled, sounds } from "@/lib/sounds";
+import {
+  isPushSupported,
+  isPushSubscribed,
+  subscribeToPush,
+  unsubscribeFromPush,
+} from "@/lib/push";
 
 const AVATAR_COLORS = ["#6366f1", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899"];
 const PRESET_GIFS = [
@@ -27,6 +33,7 @@ interface SettingsModalProps {
     avatar_url: string | null;
     bio?: string;
     banner_url?: string | null;
+    activity_text?: string | null;
   }) => Promise<void>;
   onSignOut: () => void;
   onClose: () => void;
@@ -49,6 +56,17 @@ export function SettingsModal({
   const [color, setColor] = useState(me.avatar_color);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(me.avatar_url ?? null);
   const [bio, setBio] = useState(me.bio || "");
+  const [activity, setActivity] = useState(me.activity_text || "");
+  const [pushOn, setPushOn] = useState<boolean | null>(null);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushError, setPushError] = useState<string | null>(null);
+  useEffect(() => {
+    if (isPushSupported()) {
+      void isPushSubscribed().then((v) => setPushOn(v));
+    } else {
+      setPushOn(false);
+    }
+  }, []);
   const [bannerUrl, setBannerUrl] = useState<string | null>(me.banner_url ?? null);
   const [uploading, setUploading] = useState(false);
   const [notifPerm, setNotifPerm] = useState<string>(
@@ -172,8 +190,30 @@ export function SettingsModal({
       avatar_url: avatarUrl,
       bio: bio.trim().slice(0, 190),
       banner_url: bannerUrl,
+      activity_text: activity.trim().slice(0, 80) || null,
     });
     setSaving(false);
+  };
+
+  const togglePush = async () => {
+    setPushBusy(true);
+    setPushError(null);
+    try {
+      if (pushOn) {
+        await unsubscribeFromPush();
+        setPushOn(false);
+      } else {
+        await subscribeToPush();
+        setPushOn(true);
+        setNotifPerm(
+          typeof Notification !== "undefined" ? Notification.permission : "default"
+        );
+      }
+    } catch (e) {
+      setPushError(e instanceof Error ? e.message : "Ошибка Web Push");
+    } finally {
+      setPushBusy(false);
+    }
   };
 
   const navItem = (id: Tab, label: string, icon: string) => (
@@ -345,6 +385,18 @@ export function SettingsModal({
                   <div className="text-right text-[11px] text-zinc-500">
                     {bio.length}/190
                   </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+                    Активность — видна в профиле 🎮
+                  </label>
+                  <input
+                    value={activity}
+                    onChange={(e) => setActivity(e.target.value.slice(0, 80))}
+                    placeholder="Играю в CS2"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+                  />
                 </div>
 
                 <div>
@@ -643,9 +695,52 @@ export function SettingsModal({
                   </button>
                 </div>
                 <p className="text-[11px] text-zinc-500 leading-relaxed">
-                  Честно: полностью закрытый браузер без открытого сайта
-                  уведомлять не сможет — для этого нужен серверный Web Push.
-                  С открытым сайтом (даже в другой вкладке/в фоне) работает всё.
+                  С открытым сайтом (даже в другой вкладке/в фоне) работает
+                  всё. Для полностью закрытого браузера включи серверные пуши
+                  ниже.
+                </p>
+              </div>
+              <div className="bg-[#181920] border border-white/10 rounded-2xl p-5 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="font-semibold text-sm">
+                      Пуши при закрытом браузере 📬
+                    </div>
+                    <div className="text-xs text-zinc-400 leading-relaxed">
+                      Настоящие серверные уведомления: личные сообщения,
+                      упоминания и входящие звонки прилетят, даже если сайт
+                      не открыт. Сейчас:{" "}
+                      <span className="text-zinc-200 font-semibold">
+                        {pushOn === null
+                          ? "…"
+                          : pushOn
+                          ? "включены ✅"
+                          : "выключены"}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => void togglePush()}
+                    disabled={pushBusy || !isPushSupported()}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 disabled:opacity-40 text-xs font-semibold shrink-0 transition"
+                  >
+                    {pushBusy ? "…" : pushOn ? "Выключить" : "Включить 🚀"}
+                  </button>
+                </div>
+                {pushError && (
+                  <div className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 p-2.5 rounded-xl">
+                    {pushError}
+                  </div>
+                )}
+                {!isPushSupported() && (
+                  <div className="text-xs text-zinc-500">
+                    Этот браузер не поддерживает Web Push (нужен Chrome, Edge
+                    или Firefox).
+                  </div>
+                )}
+                <p className="text-[11px] text-zinc-500 leading-relaxed">
+                  Работает через Supabase Edge Function: нужен upgrade_v7.sql
+                  и задеплоенная функция «push» (инструкция в README).
                 </p>
               </div>
               <div className="bg-[#181920] border border-white/10 rounded-2xl p-5 flex items-center justify-between">

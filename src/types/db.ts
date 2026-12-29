@@ -10,6 +10,7 @@ export interface Profile {
   custom_status: string;
   bio?: string;
   banner_url?: string | null;
+  activity_text?: string | null;
   created_at: string;
 }
 
@@ -112,6 +113,7 @@ export interface Server {
   invite_max_uses?: number | null;
   invite_expires_at?: string | null;
   invite_uses?: number;
+  verification_level?: number;
   created_at: string;
 }
 
@@ -154,4 +156,76 @@ export interface DirectMessage {
   pinned?: boolean;
   poll?: PollData | null;
   created_at: string;
+}
+
+// ---- v7 ----
+export interface AuditLog {
+  id: string;
+  server_id: string;
+  actor_id?: string | null;
+  action: string;
+  target_id?: string | null;
+  target_name?: string | null;
+  details?: string | null;
+  created_at: string;
+}
+
+export interface ServerEvent {
+  id: string;
+  server_id: string;
+  channel_id?: string | null;
+  title: string;
+  description: string;
+  starts_at: string;
+  created_by: string;
+  created_at?: string;
+}
+
+export interface WebhookRow {
+  id: string;
+  server_id: string;
+  channel_id: string;
+  name: string;
+  token: string;
+  created_by: string;
+  created_at?: string;
+}
+
+export interface PushSubscriptionRow {
+  id: string;
+  user_id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  created_at?: string;
+}
+
+export interface MessageReminder {
+  id: string;
+  user_id: string;
+  remind_at: string;
+  title: string;
+  body: string;
+  url: string;
+  done: boolean;
+  created_at?: string;
+}
+
+export interface ScheduledMessage {
+  id: string;
+  user_id: string;
+  server_id?: string | null;
+  channel_id?: string | null;
+  receiver_id?: string | null;
+  content: string;
+  send_at: string;
+  created_at?: string;
+}
+
+export interface Sticker {
+  id: string;
+  user_id: string;
+  name: string;
+  url: string;
+  created_at?: string;
 }
