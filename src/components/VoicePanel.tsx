@@ -46,6 +46,8 @@ interface VoiceStageProps {
   onToggleMinimize?: () => void;
   /** Вызывается один раз, когда первый собеседник реально соединился (медиа пошло) */
   onFirstRemoteConnected?: () => void;
+  /** Локальный статус «я говорю» — для voice-presence в сайдбаре */
+  onSelfSpeaking?: (speaking: boolean) => void;
 }
 
 export type ScreenQuality = "720" | "1080" | "fps";
@@ -182,6 +184,7 @@ export function VoiceStage({
   mini = false,
   onToggleMinimize,
   onFirstRemoteConnected,
+  onSelfSpeaking,
 }: VoiceStageProps) {
   const mesh = useContext(VoiceMeshContext);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -384,6 +387,10 @@ export function VoiceStage({
         isSpeaking: !deafened && p.speaking,
         isMuted: !p.micOn,
       }))
+    );
+    const selfParticipant = participants.find((p) => p.isLocal);
+    onSelfSpeaking?.(
+      !!selfParticipant && !deafened && selfParticipant.speaking
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [membersKey]);

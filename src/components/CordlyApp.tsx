@@ -270,6 +270,21 @@ export function CordlyApp() {
   const [voiceMembers, setVoiceMembers] = useState<VoiceMemberInfo[]>([]);
   const [voiceDeafened, setVoiceDeafened] = useState(false);
   const [voiceMuted, setVoiceMuted] = useState(false);
+  const [voiceSpeakingSelf, setVoiceSpeakingSelf] = useState(false);
+  // Voice presence: кто сейчас в голосовом канале на сервере или в ЛС-звонке
+  type VoicePresenceInfo = {
+    userId: string;
+    name: string;
+    serverId: string | null;
+    channelId: string | null;
+    channelName: string | null;
+    dmRoom: string | null;
+    speaking: boolean;
+    muted: boolean;
+  };
+  const [voicePresence, setVoicePresence] = useState<
+    Record<string, VoicePresenceInfo>
+  >({});
   const [viewVoiceStage, setViewVoiceStage] = useState(false);
   // DM-звонки (личные сообщения)
   const [dmCallUserId, setDmCallUserId] = useState<string | null>(null);
@@ -383,6 +398,119 @@ export function CordlyApp() {
   const dmCallConnectedRef = useRef(false);
   const outgoingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const typingChannelRef = useRef<import("@supabase/supabase-js").RealtimeChannel | null>(null);
+  // --- Voice presence: анонсируем себя в общем канале, чтобы другие видели
+  // нас в голосовом канале сервера / в ЛС-звонке ещё до входа ---
+  const vpChannelRef = useRef<import("@supabase/supabase-js").RealtimeChannel | null>(null);
+  const vpSubscribedRef = useRef(false);
+  const vpLastSentRef = useRef(0);
+  const vpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const vpStateRef = useRef<Omit<VoicePresenceInfo, "userId">>({
+    name: "",
+    serverId: null,
+    channelId: null,
+    channelName: null,
+    dmRoom: null,
+    speaking: false,
+    muted: false,
+  });
+  const publishVoicePresence = useCallback(
+    (force = false) => {
+      const ch = vpChannelRef.current;
+      const uid = session?.user?.id;
+      if (!ch || !vpSubscribedRef.current || !uid) return;
+      const send = () => {
+        vpLastSentRef.current = Date.now();
+        void ch.track({ userId: uid, ...vpStateRef.current }).catch(() => {});
+      };
+      if (!force && Date.now() - vpLastSentRef.current < 350) {
+        if (!vpTimerRef.current) {
+          vpTimerRef.current = setTimeout(() => {
+            vpTimerRef.current = null;
+            send();
+          }, 360);
+        }
+        return;
+      }
+      send();
+    },
+    [session?.user?.id]
+  );
+  useEffect(() => {
+    if (!me) return;
+    vpStateRef.current = {
+      name: me.display_name,
+      serverId: activeVoiceChannel ? activeServerId : null,
+      channelId: activeVoiceChannel?.id ?? null,
+      channelName: activeVoiceChannel?.name ?? null,
+      dmRoom: dmCallRoom,
+      speaking: voiceSpeakingSelf && (!!activeVoiceChannel || !!dmCallRoom),
+      muted: voiceMuted || voiceDeafened,
+    };
+    publishVoicePresence();
+  }, [
+    me,
+    activeVoiceChannel,
+    activeServerId,
+    dmCallRoom,
+    voiceSpeakingSelf,
+    voiceMuted,
+    voiceDeafened,
+    publishVoicePresence,
+  ]);
+  useEffect(() => {
+    const uid = session?.user?.id;
+    if (!uid) return;
+    const channel = supabase.channel("voice-presence:all", {
+      config: { presence: { key: uid } },
+    });
+    vpChannelRef.current = channel;
+    const syncPresence = () => {
+      const state = channel.presenceState() as unknown as Record<
+        string,
+        Array<Record<string, unknown>>
+      >;
+      const map: Record<string, VoicePresenceInfo> = {};
+      Object.values(state).forEach((vals) => {
+        const v = vals?.[0];
+        if (!v || !v.userId) return;
+        map[String(v.userId)] = {
+          userId: String(v.userId),
+          name: String(v.name ?? ""),
+          serverId: (v.serverId as string | null) ?? null,
+          channelId: (v.channelId as string | null) ?? null,
+          channelName: (v.channelName as string | null) ?? null,
+          dmRoom: (v.dmRoom as string | null) ?? null,
+          speaking: !!v.speaking,
+          muted: !!v.muted,
+        };
+      });
+      setVoicePresence(map);
+    };
+    channel.on("presence", { event: "sync" }, syncPresence);
+    channel.on("presence", { event: "join" }, syncPresence);
+    channel.on("presence", { event: "leave" }, syncPresence);
+    channel.subscribe((status) => {
+      if (status === "SUBSCRIBED") {
+        vpSubscribedRef.current = true;
+        publishVoicePresence(true);
+      } else if (
+        status === "CHANNEL_ERROR" ||
+        status === "TIMED_OUT" ||
+        status === "CLOSED"
+      ) {
+        vpSubscribedRef.current = false;
+      }
+    });
+    return () => {
+      vpSubscribedRef.current = false;
+      vpChannelRef.current = null;
+      if (vpTimerRef.current) {
+        clearTimeout(vpTimerRef.current);
+        vpTimerRef.current = null;
+      }
+      void supabase.removeChannel(channel);
+    };
+  }, [session?.user?.id, publishVoicePresence]);
   const lastTypingSentRef = useRef(0);
   const threadRootRef = useRef<string | null>(null);
   useEffect(() => {
@@ -3166,6 +3294,24 @@ export function CordlyApp() {
   const activeServer = servers.find((s) => s.id === activeServerId);
   const activeChannel = channels.find((c) => c.id === activeChannelId);
   const activeDmUser = profiles.find((p) => p.id === activeDmUserId);
+  // Кто сейчас в звонке с открытым собеседником (видно до входа в звонок)
+  const myDmRoomWithActive =
+    mode === "dm" && activeDmUserId && me
+      ? dmRoomName(me.id, activeDmUserId)
+      : null;
+  const dmCallOccupants = myDmRoomWithActive
+    ? Object.values(voicePresence).filter(
+        (v) =>
+          v.dmRoom === myDmRoomWithActive ||
+          (!!v.dmRoom &&
+            v.dmRoom.startsWith("grp-") &&
+            v.dmRoom.includes(me?.id ?? "") &&
+            v.dmRoom.includes(activeDmUserId ?? ""))
+      )
+    : [];
+  const othersInDmCall = dmCallOccupants.filter(
+    (v) => v.userId !== (me?.id ?? "")
+  );
   const textChannels = channels.filter((c) => c.type === "text");
   const voiceChannels = channels.filter((c) => c.type === "voice");
 
@@ -3520,7 +3666,17 @@ export function CordlyApp() {
                     friendIds.has(p.id) &&
                     !blockedIds.includes(p.id)
                 )
-                .map((p) => (
+                .map((p) => {
+                  const vp = voicePresence[p.id];
+                  const myId = me?.id ?? "";
+                  const inCallWithMe =
+                    !!vp?.dmRoom &&
+                    !!myId &&
+                    (vp.dmRoom === dmRoomName(myId, p.id) ||
+                      (vp.dmRoom.startsWith("grp-") &&
+                        vp.dmRoom.includes(myId)));
+                  const inServerVoice = !!vp?.channelId;
+                  return (
                   <button
                     key={p.id}
                     onClick={() => {
@@ -3540,7 +3696,9 @@ export function CordlyApp() {
                         e.stopPropagation();
                         openPopout(p.id);
                       }}
-                      className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 relative overflow-hidden cursor-pointer hover:ring-2 hover:ring-indigo-400"
+                      className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 relative overflow-hidden cursor-pointer hover:ring-2 hover:ring-indigo-400 ${
+                        inCallWithMe ? "ring-2 ring-emerald-400" : ""
+                      }`}
                       style={{ background: p.avatar_color }}
                     >
                       {p.avatar_url ? (
@@ -3556,19 +3714,37 @@ export function CordlyApp() {
                     </div>
                     <span className="truncate flex-1 min-w-0">
                       <span className="block truncate">{p.display_name}</span>
-                      {p.custom_status && (
+                      {inCallWithMe ? (
+                        <span className="block text-[10px] text-emerald-400 truncate">
+                          в звонке с вами
+                        </span>
+                      ) : inServerVoice ? (
+                        <span className="block text-[10px] text-zinc-500 truncate">
+                          🎧 в голосовом
+                          {vp?.channelName ? ` «${vp.channelName}»` : ""}
+                        </span>
+                      ) : p.custom_status ? (
                         <span className="block text-[10px] text-zinc-500 truncate">
                           {p.custom_status}
                         </span>
-                      )}
+                      ) : null}
                     </span>
+                    {inCallWithMe && (
+                      <span
+                        title="Собеседник в звонке с вами"
+                        className="text-emerald-400 text-sm shrink-0"
+                      >
+                        📞
+                      </span>
+                    )}
                     {(unreadDms[p.id] ?? 0) > 0 && (
                       <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center shrink-0">
                         {unreadDms[p.id] > 9 ? "9+" : unreadDms[p.id]}
                       </span>
                     )}
                   </button>
-                ))}
+                  );
+                })}
             </div>
           ) : (
             <>
@@ -3640,6 +3816,42 @@ export function CordlyApp() {
                     </div>
                     {g.items.map((c) => {
                     const isJoined = activeVoiceChannel?.id === c.id;
+                    const occupantsMap = new Map<
+                      string,
+                      {
+                        userId: string;
+                        name: string;
+                        speaking: boolean;
+                        muted: boolean;
+                      }
+                    >();
+                    Object.values(voicePresence).forEach((v) => {
+                      if (
+                        v.channelId === c.id &&
+                        v.serverId === activeServerId
+                      ) {
+                        occupantsMap.set(v.userId, {
+                          userId: v.userId,
+                          name: v.name,
+                          speaking: v.speaking,
+                          muted: v.muted,
+                        });
+                      }
+                    });
+                    if (isJoined) {
+                      voiceMembers.forEach((vm) => {
+                        const ex = occupantsMap.get(vm.identity);
+                        occupantsMap.set(vm.identity, {
+                          userId: vm.identity,
+                          name: vm.name,
+                          speaking: ex
+                            ? ex.speaking || vm.isSpeaking
+                            : vm.isSpeaking,
+                          muted: vm.isMuted ?? ex?.muted ?? false,
+                        });
+                      });
+                    }
+                    const occupants = [...occupantsMap.values()];
                     return (
                       <div key={c.id} className="mb-1">
                         <button
@@ -3665,16 +3877,16 @@ export function CordlyApp() {
                           <span>🔊</span>
                           <span className="truncate">{c.name}</span>
                         </button>
-                        {isJoined && voiceMembers.length > 0 && (
+                        {occupants.length > 0 && (
                           <div className="mt-1 ml-6 space-y-1">
-                            {voiceMembers.map((vm) => {
-                              const prof = getProfile(vm.identity);
-                              // При дефене анимация речи не должна светиться
-                              const speaking = !voiceDeafened && vm.isSpeaking;
+                            {occupants.map((o) => {
+                              const prof = getProfile(o.userId);
+                              const speaking = o.speaking;
                               return (
                                 <div
-                                  key={vm.identity}
-                                  className="flex items-center gap-2 px-1.5 py-1 rounded-lg hover:bg-white/[0.04]"
+                                  key={o.userId}
+                                  onClick={() => openPopout(o.userId)}
+                                  className="flex items-center gap-2 px-1.5 py-1 rounded-lg hover:bg-white/[0.04] cursor-pointer"
                                 >
                                   <div
                                     className={`w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white shrink-0 overflow-hidden ${
@@ -3689,7 +3901,7 @@ export function CordlyApp() {
                                     {prof?.avatar_url ? (
                                       <img src={prof.avatar_url} alt="" className="w-full h-full object-cover" />
                                     ) : (
-                                      (vm.name || "?")[0].toUpperCase()
+                                      (o.name || prof?.display_name || "?")[0].toUpperCase()
                                     )}
                                   </div>
                                   <span
@@ -3699,8 +3911,16 @@ export function CordlyApp() {
                                         : "text-zinc-400"
                                     }`}
                                   >
-                                    {vm.name}
+                                    {prof?.display_name ?? o.name}
                                   </span>
+                                  {o.muted && (
+                                    <span
+                                      title="Микрофон выключён"
+                                      className="text-[10px] shrink-0"
+                                    >
+                                      🔇
+                                    </span>
+                                  )}
                                 </div>
                               );
                             })}
@@ -3889,6 +4109,49 @@ export function CordlyApp() {
                 : activeDmUser?.display_name ?? "Выберите собеседника"
               : activeChannel?.name ?? "Создайте сервер"}
           </span>
+          {othersInDmCall.length > 0 && (
+            <span className="flex items-center gap-1.5 shrink-0">
+              <span className="flex -space-x-1.5">
+                {othersInDmCall.slice(0, 3).map((v) => {
+                  const prof = getProfile(v.userId);
+                  return (
+                    <span
+                      key={v.userId}
+                      title={prof?.display_name ?? v.name}
+                      className={`w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white overflow-hidden border-2 border-[#16171d] ${
+                        v.speaking ? "ring-2 ring-emerald-400" : ""
+                      }`}
+                      style={{ background: prof?.avatar_color ?? "#6366f1" }}
+                    >
+                      {prof?.avatar_url ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={prof.avatar_url}
+                          alt=""
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        (prof?.display_name ?? v.name ?? "?")[0]?.toUpperCase()
+                      )}
+                    </span>
+                  );
+                })}
+              </span>
+              <span className="text-[11px] font-semibold text-emerald-400 hidden sm:block">
+                В звонке
+              </span>
+              {!dmCallRoom && (
+                <button
+                  onClick={() =>
+                    void startDmCall(false, activeDmUserId ?? undefined)
+                  }
+                  className="px-2 py-0.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-white text-[11px] font-semibold transition active:scale-95"
+                >
+                  Зайти
+                </button>
+              )}
+            </span>
+          )}
           <div className="flex-1" />
           {mode === "dm" && activeDmUserId && (
             <>
@@ -3956,6 +4219,7 @@ export function CordlyApp() {
                 mini={dmCallMinimized}
                 onToggleMinimize={() => setDmCallMinimized((v) => !v)}
                 onFirstRemoteConnected={handleFirstRemoteConnected}
+                onSelfSpeaking={setVoiceSpeakingSelf}
                 autoCamera={dmCallWithVideo}
                 deafened={voiceDeafened}
                 setDeafened={setVoiceDeafened}
@@ -4004,6 +4268,7 @@ export function CordlyApp() {
                   micMuted={voiceMuted}
                   setMicMuted={setVoiceMuted}
                   onMembersChange={setVoiceMembers}
+                  onSelfSpeaking={setVoiceSpeakingSelf}
                   avatarMap={Object.fromEntries(
                     profiles.map((p) => [p.id, p.avatar_url])
                   )}
