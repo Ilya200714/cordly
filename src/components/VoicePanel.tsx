@@ -1476,6 +1476,7 @@ export function VoiceConnection({
   const screenAudioTrackRef = useRef<MediaStreamTrack | null>(null);
   const sbDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const sbTrackRef = useRef<MediaStreamTrack | null>(null);
+  const sbBusRef = useRef<GainNode | null>(null);
   const [localMicTrack, setLocalMicTrack] =
     useState<MediaStreamTrack | null>(null);
   const [peers, setPeers] = useState<PeerRuntime[]>([]);
@@ -2390,10 +2391,15 @@ export function VoiceConnection({
       if (ctx.state === "suspended") void ctx.resume().catch(() => {});
       if (!sbDestRef.current) {
         sbDestRef.current = ctx.createMediaStreamDestination();
-        // Локальный мониторинг: ты тоже слышишь свои звуки доски
+        // Шина звука доски: один вход — и в WebRTC-трек, и напрямую
+        // в локальный мониторинг. Раньше звук шёл только через
+        // MediaStreamDestination, и Chrome мог отдавать в него тишину.
+        sbBusRef.current = ctx.createGain();
+        sbBusRef.current.gain.value = 1;
+        sbBusRef.current.connect(sbDestRef.current);
         const monitor = ctx.createGain();
         monitor.gain.value = 0.7;
-        sbDestRef.current.connect(monitor);
+        sbBusRef.current.connect(monitor);
         monitor.connect(ctx.destination);
         sbTrackRef.current =
           sbDestRef.current.stream.getAudioTracks()[0] ?? null;
@@ -2410,7 +2416,8 @@ export function VoiceConnection({
         type: "sb",
         trackId: sbTrackRef.current?.id,
       });
-      if (sbDestRef.current) synthSoundboard(kind, ctx, sbDestRef.current);
+      const sbOut = sbBusRef.current ?? sbDestRef.current;
+      if (sbOut) synthSoundboard(kind, ctx, sbOut);
     },
     [broadcast, displayName, getAudioCtx, syncAllSenders, updatePresenceIds, userId]
   );

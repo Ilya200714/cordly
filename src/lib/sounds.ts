@@ -83,26 +83,7 @@ function playClick(startFreq: number, endFreq: number, duration = 0.065, delay =
   osc.stop(now + duration + 0.02);
 }
 
-// Классический телефонный гудок: 440+480 Гц одновременно
-function playRingTone(delay = 0, duration = 1.0, volume = 0.05) {
-  const ctx = getCtx();
-  if (!ctx) return;
-  const now = ctx.currentTime + delay;
-  const gain = ctx.createGain();
-  gain.gain.setValueAtTime(0.0001, now);
-  gain.gain.linearRampToValueAtTime(volume, now + 0.02);
-  gain.gain.setValueAtTime(volume, now + duration - 0.03);
-  gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
-  gain.connect(ctx.destination);
-  [440, 480].forEach((f) => {
-    const osc = ctx.createOscillator();
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(f, now);
-    osc.connect(gain);
-    osc.start(now);
-    osc.stop(now + duration + 0.02);
-  });
-}
+// Телефонного гудка здесь больше нет: исходящий звонок — мягкий мотив Discord
 
 export function isSoundEnabled(): boolean {
   if (typeof window === "undefined") return true;
@@ -120,19 +101,23 @@ let outgoingTimer: ReturnType<typeof setInterval> | null = null;
 
 function incomingRingOnce() {
   if (!isSoundEnabled()) return;
-  // Длинная мелодия входящего: подъём, пауза и мягкое эхо — повтор каждые ~3.4 с,
-  // пока звонок не примут/не отклонят. Звучит всё время ожидания, а не один раз.
-  playMarimba(523.25, 0.34, 0, 0.16); // C5
-  playMarimba(659.25, 0.34, 0.13, 0.16); // E5
-  playMarimba(783.99, 0.42, 0.26, 0.17); // G5
-  playMarimba(1046.5, 0.55, 0.4, 0.13); // C6
-  playMarimba(659.25, 0.3, 1.15, 0.09);
-  playMarimba(783.99, 0.38, 1.28, 0.09);
+  // Входящий как в Discord: тёплая мелодия маримбы вверх и мягкое эхо вниз,
+  // цикл ~3.4 с, пока звонок не примут/не отклонят
+  playMarimba(293.66, 0.5, 0, 0.05); // D4 — тихая подложка
+  playMarimba(587.33, 0.32, 0, 0.16); // D5
+  playMarimba(739.99, 0.32, 0.15, 0.16); // F#5
+  playMarimba(880.0, 0.36, 0.3, 0.17); // A5
+  playMarimba(1174.66, 0.55, 0.45, 0.14); // D6
+  playMarimba(880.0, 0.3, 1.1, 0.09);
+  playMarimba(739.99, 0.3, 1.24, 0.09);
+  playMarimba(587.33, 0.42, 1.38, 0.1);
 }
 
 function outgoingRingOnce() {
   if (!isSoundEnabled()) return;
-  playRingTone(0, 1.1, 0.045);
+  // Исходящий как в Discord: мягкий двухзвучный мотив, а не телефонный гудок
+  playMarimba(659.25, 0.28, 0, 0.1); // E5
+  playMarimba(987.77, 0.45, 0.18, 0.085); // B5
 }
 
 export function startIncomingRing() {
