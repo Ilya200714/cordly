@@ -1565,8 +1565,15 @@ export function VoiceConnection({
           track.kind === "audio" &&
           !!peer.screenAudioTrackId &&
           track.id === peer.screenAudioTrackId;
+        // Звуковая доска: по id из сигналинга, а если он ещё не дошёл —
+        // это уже второй аудиотрек собеседника (первый — его микрофон)
+        const hasExistingAudio = peer.stream.getAudioTracks().length > 0;
         const isSb =
-          track.kind === "audio" && !!peer.sbTrackId && track.id === peer.sbTrackId;
+          track.kind === "audio" &&
+          !isScreenAudio &&
+          ((!!peer.sbTrackId && track.id === peer.sbTrackId) ||
+            (hasExistingAudio && track.id !== peer.screenAudioTrackId));
+        if (isSb && !peer.sbTrackId) peer.sbTrackId = track.id;
         const attach = (t: MediaStreamTrack) => {
           if (t.kind === "video" && peer.screenTrackId && t.id === peer.screenTrackId) {
             if (!peer.screenStream.getTracks().includes(t)) {
@@ -1580,7 +1587,10 @@ export function VoiceConnection({
             if (!peer.screenStream.getTracks().includes(t)) {
               peer.screenStream.addTrack(t);
             }
-          } else if (t.kind === "audio" && peer.sbTrackId && t.id === peer.sbTrackId) {
+          } else if (
+            t.kind === "audio" &&
+            (isSb || (peer.sbTrackId && t.id === peer.sbTrackId))
+          ) {
             if (!peer.sbStream.getTracks().includes(t)) {
               peer.sbStream.addTrack(t);
             }
@@ -1778,6 +1788,10 @@ export function VoiceConnection({
         if (peer) {
           peer.sbTrackId = payload.trackId;
           if (payload.trackId) {
+            // Если трек успели подключить как микрофон через GainNode — снимаем
+            const node = gainNodesRef.current.get(payload.from);
+            if (node && node.trackId === payload.trackId)
+              disconnectGainNode(payload.from);
             const track = peer.stream
               .getTracks()
               .find((t) => t.id === payload.trackId);
@@ -1890,6 +1904,8 @@ export function VoiceConnection({
           peer.screenTrackId = first.screenTrackId as string;
         const move = (tid: string | undefined, target: MediaStream) => {
           if (!tid) return;
+          const node = gainNodesRef.current.get(key);
+          if (node && node.trackId === tid) disconnectGainNode(key);
           const t = peer.stream.getTracks().find((x) => x.id === tid);
           if (t && !target.getTracks().includes(t)) {
             peer.stream.removeTrack(t);
@@ -2141,6 +2157,11 @@ export function VoiceConnection({
       if (!ctx) return;
       if (!sbDestRef.current) {
         sbDestRef.current = ctx.createMediaStreamDestination();
+        // Локальный мониторинг: ты тоже слышишь свои звуки доски
+        const monitor = ctx.createGain();
+        monitor.gain.value = 0.7;
+        sbDestRef.current.connect(monitor);
+        monitor.connect(ctx.destination);
         sbTrackRef.current =
           sbDestRef.current.stream.getAudioTracks()[0] ?? null;
         syncAllSenders();
