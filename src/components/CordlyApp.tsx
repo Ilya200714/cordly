@@ -1870,6 +1870,8 @@ export function CordlyApp() {
                             } else {
                               if (dmCallUserId) void endDmCall();
                               sounds.joinVoice();
+                              setVoiceDeafened(false);
+                              setVoiceMuted(false);
                               setActiveVoiceChannel(c);
                               setViewVoiceStage(true);
                             }
@@ -2124,6 +2126,7 @@ export function CordlyApp() {
               >
                 <VoiceStage
                   channelTitle={activeVoiceChannel.name}
+                  roomName={activeVoiceChannel.id}
                   deafened={voiceDeafened}
                   setDeafened={setVoiceDeafened}
                   micMuted={voiceMuted}
@@ -2158,6 +2161,7 @@ export function CordlyApp() {
                     channelTitle={
                       getProfile(dmCallUserId)?.display_name ?? "Личный звонок"
                     }
+                    roomName={dmRoomName(session.user.id, dmCallUserId)}
                     dmCall
                     autoCamera={dmCallWithVideo}
                     deafened={voiceDeafened}

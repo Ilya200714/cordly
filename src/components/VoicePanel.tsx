@@ -4,12 +4,13 @@ import { useEffect, useRef, useState } from "react";
 import {
   LiveKitRoom,
   RoomAudioRenderer,
+  useConnectionState,
   useParticipants,
   useLocalParticipant,
   useTracks,
   VideoTrack,
 } from "@livekit/components-react";
-import { Track } from "livekit-client";
+import { ConnectionState, Track } from "livekit-client";
 import { sounds } from "@/lib/sounds";
 
 export interface VoiceMemberInfo {
@@ -32,6 +33,8 @@ interface VoiceStageProps {
   dmCall?: boolean;
   /** Сразу включить камеру (кнопка видеозвонка в ЛС) */
   autoCamera?: boolean;
+  /** Имя комнаты — для диагностики «мы в одной комнате?» */
+  roomName?: string;
 }
 
 export function VoiceStage({
@@ -45,6 +48,7 @@ export function VoiceStage({
   setMicMuted,
   dmCall = false,
   autoCamera = false,
+  roomName,
 }: VoiceStageProps) {
   const participants = useParticipants();
   const {
@@ -53,6 +57,8 @@ export function VoiceStage({
     isCameraEnabled,
     isScreenShareEnabled,
   } = useLocalParticipant();
+  const connectionState = useConnectionState();
+  const [micError, setMicError] = useState<string | null>(null);
 
   const cameraTracks = useTracks([Track.Source.Camera], {
     onlySubscribed: false,
@@ -64,17 +70,53 @@ export function VoiceStage({
 
   const containerRef = useRef<HTMLDivElement>(null);
 
-  // Дефен/мьют из родителя (кнопки в сайдбаре) реально управляют микрофоном LiveKit
+  // Дефен/мьют из родителя (кнопки в сайдбаре) реально управляют микрофоном LiveKit.
+  // Включаем микрофон только после фактического подключения к комнате и
+  // показываем ошибку, если браузер запретил доступ к микрофону.
   useEffect(() => {
+    if (connectionState !== ConnectionState.Connected) return;
     if (deafened || micMuted) {
       if (isMicrophoneEnabled) {
         localParticipant.setMicrophoneEnabled(false).catch(() => {});
       }
-    } else if (!isMicrophoneEnabled) {
-      localParticipant.setMicrophoneEnabled(true).catch(() => {});
+      return;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deafened, micMuted, localParticipant]);
+    if (!isMicrophoneEnabled) {
+      localParticipant
+        .setMicrophoneEnabled(true)
+        .then((enabled) => {
+          if (enabled) setMicError(null);
+        })
+        .catch((err) => {
+          setMicError(
+            err instanceof Error && err.message
+              ? err.message
+              : "Нет доступа к микрофону"
+          );
+        });
+    }
+  }, [
+    connectionState,
+    deafened,
+    micMuted,
+    isMicrophoneEnabled,
+    localParticipant,
+  ]);
+
+  // Явно подписываемся на микрофон каждого собеседника — без этого
+  // RemoteTrackPublication может остаться unsubscribed и звука не будет.
+  useEffect(() => {
+    participants.forEach((p) => {
+      if (p.isLocal) return;
+      const publication = p.getTrackPublication(Track.Source.Microphone);
+      const remotePublication = publication as
+        | { isSubscribed?: boolean; setSubscribed?: (v: boolean) => void }
+        | undefined;
+      if (remotePublication && !remotePublication.isSubscribed) {
+        remotePublication.setSubscribed?.(true);
+      }
+    });
+  }, [participants]);
 
   // Видеозвонок в ЛС: камеру включаем сами один раз при входе
   const autoCameraAppliedRef = useRef(false);
@@ -144,6 +186,59 @@ export function VoiceStage({
       ref={containerRef}
       className="flex-1 flex flex-col bg-[#0b0c10] relative overflow-hidden"
     >
+      {(connectionState !== ConnectionState.Connected ||
+        participants.length <= 1 ||
+        micError ||
+        (!deafened && !micMuted && !isMicrophoneEnabled)) && (
+        <div className="shrink-0 px-4 pt-3 flex justify-center">
+          <div className="max-w-3xl w-full rounded-xl border border-amber-400/25 bg-amber-500/10 text-amber-200 text-xs leading-relaxed px-3.5 py-2.5 text-center">
+            {micError ? (
+              <span className="flex flex-wrap items-center justify-center gap-2">
+                <span>
+                  Нет доступа к микрофону: {micError}. Разреши доступ к микрофону
+                  в браузере (значок замка рядом с адресом) — иначе тебя не
+                  будет слышно.
+                </span>
+                <button
+                  onClick={() => {
+                    setMicError(null);
+                    localParticipant
+                      .setMicrophoneEnabled(true)
+                      .then((enabled) => {
+                        if (!enabled) {
+                          setMicError(
+                            "Браузер не включил микрофон. Проверь разрешение сайта."
+                          );
+                        }
+                      })
+                      .catch((err) => {
+                        setMicError(
+                          err instanceof Error && err.message
+                            ? err.message
+                            : "Нет доступа к микрофону"
+                        );
+                      });
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 text-amber-100 font-semibold shrink-0"
+                >
+                  Разрешить микрофон
+                </button>
+              </span>
+            ) : connectionState !== ConnectionState.Connected ? (
+              <>Подключение к голосовому серверу LiveKit…</>
+            ) : participants.length <= 1 ? (
+              <>
+                Пока в комнате только вы (участников: {participants.length}).
+                Второй человек должен зайти в этот же голосовой канал или принять
+                DM-звонок.
+                {roomName ? ` Комната: …${roomName.slice(-8)}` : ""}
+              </>
+            ) : (
+              <>Ваш микрофон сейчас выключен — собеседник вас не слышит.</>
+            )}
+          </div>
+        </div>
+      )}
       <div
         className={`flex-1 flex items-center justify-center overflow-y-auto ${
           dmCall ? "p-4" : "p-6"
@@ -354,6 +449,9 @@ export function VoiceConnection({
 
   useEffect(() => {
     let active = true;
+    setError(null);
+    setToken(null);
+    setWsUrl(null);
     (async () => {
       try {
         const params = new URLSearchParams({
@@ -397,11 +495,20 @@ export function VoiceConnection({
 
   return (
     <LiveKitRoom
+      key={`${roomName}:${userId}`}
       token={token}
       serverUrl={wsUrl}
       connect={true}
-      audio={true}
+      audio={{
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      }}
       video={false}
+      options={{ adaptiveStream: false, dynacast: false }}
+      onConnected={() => {
+        console.info("[LiveKit] connected to room", roomName);
+      }}
       onDisconnected={onLeave}
       style={{ display: "contents" }}
     >
