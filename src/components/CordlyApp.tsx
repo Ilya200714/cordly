@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabase";
 import type {
@@ -9,10 +9,17 @@ import type {
   DirectMessage,
   Friendship,
   Message,
+  PollData,
   Profile,
   ReactionsMap,
+  SavedItem,
   Server,
+  ServerBan,
+  ServerEmoji,
   ServerMember,
+  ServerRole,
+  UserBlock,
+  UserNote,
   UserStatus,
 } from "@/types/db";
 import {
@@ -21,7 +28,14 @@ import {
   type VoiceMemberInfo,
 } from "@/components/VoicePanel";
 import { SettingsModal } from "@/components/SettingsModal";
-import { sounds } from "@/lib/sounds";
+import {
+  sounds,
+  startIncomingRing,
+  startOutgoingRing,
+  stopAllRings,
+  stopIncomingRing,
+  stopOutgoingRing,
+} from "@/lib/sounds";
 
 const EMOJIS = ["😀", "😂", "🔥", "❤️", "🚀", "👍", "👀", "🎉", "😮", "😢", "💯", "✅", "⚡", "🤝", "😎", "🤔", "🧠", "🎮"];
 const QUICK_REACTIONS = ["👍", "❤️", "🔥", "😂", "🚀"];
@@ -33,6 +47,115 @@ const STATUS_DOT: Record<UserStatus, string> = {
   dnd: "bg-rose-500",
   invisible: "bg-zinc-500",
 };
+
+const STATUS_LABEL: Record<UserStatus, string> = {
+  online: "В сети",
+  idle: "Нет на месте",
+  dnd: "Не беспокоить",
+  invisible: "Невидимый",
+};
+
+const GIFS = [
+  "https://media.giphy.com/media/v1.Y2lkPTc5MGI3NjExaG5tYnQ4Zm9tZGd5YnQ5a3h4b2R5eG5xY2x4b2R5eG5xY2x4b2R5/JIX9t2j0ZTN9S/giphy.gif",
+  "https://media.giphy.com/media/3o7aD2saalBwwftBIY/giphy.gif",
+  "https://media.giphy.com/media/l0HlBO7eyXzSZkJri/giphy.gif",
+  "https://media.giphy.com/media/26tn33aiTi1jkl6H6/giphy.gif",
+  "https://media.giphy.com/media/xT9IgG50Fb7Mi0prBC/giphy.gif",
+  "https://media.giphy.com/media/3oriO0OEd9QIDdllqo/giphy.gif",
+];
+
+const ROLE_PERMISSIONS: { id: string; label: string; desc: string }[] = [
+  { id: "administrator", label: "Администратор", desc: "Все права сразу" },
+  { id: "manage_server", label: "Управление сервером", desc: "Баннер, правила, эмодзи" },
+  { id: "manage_channels", label: "Управление каналами", desc: "Создание каналов" },
+  { id: "manage_roles", label: "Управление ролями", desc: "Выдача ролей и мутов" },
+  { id: "kick_members", label: "Кикать участников", desc: "Выгонять с сервера" },
+  { id: "ban_members", label: "Банить участников", desc: "Бан навсегда + разбан" },
+  { id: "mute_members", label: "Замьютить участников", desc: "Тайм-аут на время" },
+  { id: "pin_messages", label: "Закреплять сообщения", desc: "Pin чужих сообщений" },
+  { id: "delete_messages", label: "Удалять сообщения", desc: "Модерация чата" },
+];
+
+function extractFirstUrl(content: string): string | null {
+  const m = content.match(/https?:\/\/[^\s<]+/);
+  return m ? m[0] : null;
+}
+
+function LinkPreview({ url }: { url: string }) {
+  const yt = url.match(
+    /(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/)|youtu\.be\/)([\w-]{6,20})/
+  );
+  const isDirectImage = /\.(png|jpe?g|gif|webp|avif)(\?.*)?$/i.test(url);
+  const isDirectVideo = /\.(mp4|webm|mov)(\?.*)?$/i.test(url);
+  if (isDirectVideo) {
+    return (
+      <video
+        src={url}
+        controls
+        className="mt-2 max-w-sm max-h-72 rounded-xl border border-white/10 bg-black"
+      />
+    );
+  }
+  if (yt) {
+    return (
+      <a
+        href={url}
+        target="_blank"
+        rel="noreferrer"
+        className="mt-2 flex max-w-sm items-center gap-3 rounded-xl border border-white/10 bg-black/30 p-2.5 hover:border-red-400/40 transition"
+      >
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src={`https://i.ytimg.com/vi/${yt[1]}/hqdefault.jpg`}
+          alt=""
+          className="w-28 h-16 object-cover rounded-lg shrink-0 bg-black"
+        />
+        <span className="min-w-0">
+          <span className="block text-xs font-bold text-red-400">
+            ▶ YouTube
+          </span>
+          <span className="block text-[11px] text-zinc-400 truncate">
+            {url.replace(/^https?:\/\//, "")}
+          </span>
+        </span>
+      </a>
+    );
+  }
+  if (isDirectImage) {
+    return (
+      <a href={url} target="_blank" rel="noreferrer" className="block mt-2">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src={url}
+          alt=""
+          className="max-w-sm max-h-72 rounded-xl border border-white/10"
+        />
+      </a>
+    );
+  }
+  let host = url;
+  try {
+    host = new URL(url).hostname;
+  } catch {}
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noreferrer"
+      className="mt-2 flex max-w-sm items-center gap-3 rounded-xl border border-white/10 bg-black/30 px-3 py-2.5 hover:border-sky-400/40 transition"
+    >
+      <span className="text-lg shrink-0">🔗</span>
+      <span className="min-w-0">
+        <span className="block text-xs font-semibold text-sky-300 truncate">
+          {host}
+        </span>
+        <span className="block text-[11px] text-zinc-500 truncate">
+          {url.replace(/^https?:\/\//, "")}
+        </span>
+      </span>
+    </a>
+  );
+}
 
 function formatTime(iso: string) {
   return new Date(iso).toLocaleTimeString("ru-RU", {
@@ -58,8 +181,21 @@ function escapeHtml(str: string) {
     .replace(/"/g, "&quot;");
 }
 
-function renderMarkdown(raw: string) {
+function renderMarkdown(
+  raw: string,
+  highlightName?: string | null,
+  emojiMap?: Record<string, string>
+) {
   let s = escapeHtml(raw);
+  // Упоминание меня — прячем за плейсхолдер, вернём яркой подсветкой ниже
+  const mentionToken = "MENTIONME";
+  if (highlightName) {
+    const esc = highlightName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    s = s.replace(
+      new RegExp("@" + esc + "(?![A-Za-zА-Яа-я0-9_])", "gi"),
+      mentionToken
+    );
+  }
   s = s.replace(
     /`([^`]+)`/g,
     '<code class="bg-white/10 px-1.5 py-0.5 rounded-md font-mono text-[13px]">$1</code>'
@@ -70,6 +206,20 @@ function renderMarkdown(raw: string) {
     /@([A-Za-zА-Яа-я0-9_]+)/g,
     '<span class="bg-indigo-500/25 text-indigo-200 px-1 rounded font-medium">@$1</span>'
   );
+  if (highlightName) {
+    s = s.split(mentionToken).join(
+      `<span class="bg-amber-400/40 text-amber-100 px-1 rounded font-bold">@${escapeHtml(highlightName)}</span>`
+    );
+  }
+  // Кастомные эмодзи сервера :name:
+  if (emojiMap) {
+    s = s.replace(/:([a-z0-9_]+):/gi, (m, name) => {
+      const url = emojiMap[String(name).toLowerCase()];
+      return url
+        ? `<img src="${url}" alt="${m}" class="inline-block w-5 h-5 align-[-4px] rounded mx-0.5" />`
+        : m;
+    });
+  }
   s = s.replace(
     /(https?:\/\/[^\s<]+)/g,
     '<a href="$1" target="_blank" rel="noreferrer" class="text-sky-400 hover:underline">$1</a>'
@@ -125,6 +275,71 @@ export function CordlyApp() {
   const [dmCallUserId, setDmCallUserId] = useState<string | null>(null);
   const [dmCallWithVideo, setDmCallWithVideo] = useState(false);
   const [incomingCall, setIncomingCall] = useState<CallSignal | null>(null);
+  // v6: обобщённый звонок (1-на-1 или групповой), мини-плеер
+  const [dmCallRoom, setDmCallRoom] = useState<string | null>(null);
+  const [dmCallTitle, setDmCallTitle] = useState("");
+  const [dmCallMinimized, setDmCallMinimized] = useState(false);
+  const [showGroupCall, setShowGroupCall] = useState(false);
+  const [groupSelected, setGroupSelected] = useState<string[]>([]);
+
+  // v6: профиль-попап, заметки, блокировки, сохранённое
+  const [popoutUserId, setPopoutUserId] = useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = useState("");
+  const [notesMap, setNotesMap] = useState<Record<string, string>>({});
+  const [blockedIds, setBlockedIds] = useState<string[]>([]);
+  const [savedItems, setSavedItems] = useState<SavedItem[]>([]);
+  const [viewSaved, setViewSaved] = useState(false);
+
+  // v6: статус-меню, typing, непрочитанное
+  const [showStatusMenu, setShowStatusMenu] = useState(false);
+  const [quickCustomStatus, setQuickCustomStatus] = useState("");
+  const [typingUsers, setTypingUsers] = useState<
+    Record<string, { name: string; exp: number }>
+  >({});
+  const [unreadChannels, setUnreadChannels] = useState<Record<string, number>>(
+    {}
+  );
+  const [unreadDms, setUnreadDms] = useState<Record<string, number>>({});
+  const [allChannelMeta, setAllChannelMeta] = useState<
+    { id: string; server_id: string; type: string; name: string }[]
+  >([]);
+
+  // v6: роли сервера, баны, эмодзи
+  const [serverRoles, setServerRoles] = useState<ServerRole[]>([]);
+  const [serverBans, setServerBans] = useState<ServerBan[]>([]);
+  const [serverEmojis, setServerEmojis] = useState<ServerEmoji[]>([]);
+  const [showServerManage, setShowServerManage] = useState(false);
+  const [memberManageUserId, setMemberManageUserId] = useState<string | null>(
+    null
+  );
+  const [newRoleName, setNewRoleName] = useState("");
+  const [newRoleColor, setNewRoleColor] = useState("#6366f1");
+  const [newRolePerms, setNewRolePerms] = useState<string[]>([]);
+  const [srvBannerUrl, setSrvBannerUrl] = useState("");
+  const [srvWelcome, setSrvWelcome] = useState("");
+  const [srvRules, setSrvRules] = useState("");
+  const [srvInviteMax, setSrvInviteMax] = useState("");
+  const [srvInviteDays, setSrvInviteDays] = useState("");
+  const [emojiNameInput, setEmojiNameInput] = useState("");
+  const [emojiUrlInput, setEmojiUrlInput] = useState("");
+  const [newChannelCategory, setNewChannelCategory] = useState("");
+  const [newChannelSlowmode, setNewChannelSlowmode] = useState("0");
+
+  // v6: опросы, треды, закрепы, drag&drop, быстрый переход
+  const [pollMode, setPollMode] = useState(false);
+  const [pollQuestion, setPollQuestion] = useState("");
+  const [pollOptions, setPollOptions] = useState<string[]>(["", ""]);
+  const [threadRootId, setThreadRootId] = useState<string | null>(null);
+  const [threadMessages, setThreadMessages] = useState<Message[]>([]);
+  const [threadText, setThreadText] = useState("");
+  const [showPinned, setShowPinned] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [showGif, setShowGif] = useState(false);
+  const [showQuickSwitch, setShowQuickSwitch] = useState(false);
+  const [quickQuery, setQuickQuery] = useState("");
+  const [notifPerm, setNotifPerm] = useState<string>(
+    typeof Notification !== "undefined" ? Notification.permission : "unsupported"
+  );
 
   // Composer
   const [msgText, setMsgText] = useState("");
@@ -158,6 +373,99 @@ export function CordlyApp() {
   useEffect(() => {
     profilesRef.current = profiles;
   }, [profiles]);
+
+  // v6 refs (для Realtime-обработчиков без устаревших замыканий)
+  const activeChannelRef = useRef<string | null>(null);
+  const activeDmRef = useRef<string | null>(null);
+  const modeRef = useRef(mode);
+  const blockedRef = useRef<string[]>([]);
+  const dmCallRoomRef = useRef<string | null>(null);
+  const dmCallConnectedRef = useRef(false);
+  const outgoingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const typingChannelRef = useRef<import("@supabase/supabase-js").RealtimeChannel | null>(null);
+  const lastTypingSentRef = useRef(0);
+  const threadRootRef = useRef<string | null>(null);
+  useEffect(() => {
+    activeChannelRef.current = activeChannelId;
+  }, [activeChannelId]);
+  useEffect(() => {
+    activeDmRef.current = activeDmUserId;
+  }, [activeDmUserId]);
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
+  useEffect(() => {
+    blockedRef.current = blockedIds;
+  }, [blockedIds]);
+  useEffect(() => {
+    threadRootRef.current = threadRootId;
+  }, [threadRootId]);
+
+  // v6: отметки о прочтении хранятся локально (localStorage)
+  const lastReadRef = useRef<Record<string, string>>(
+    (() => {
+      try {
+        return JSON.parse(
+          localStorage.getItem("cordly_lastread_v6") || "{}"
+        ) as Record<string, string>;
+      } catch {
+        return {};
+      }
+    })()
+  );
+  const lastReadInitializedRef = useRef(
+    typeof window !== "undefined" &&
+      !!localStorage.getItem("cordly_lastread_v6")
+  );
+  const persistLastRead = useCallback(() => {
+    try {
+      localStorage.setItem(
+        "cordly_lastread_v6",
+        JSON.stringify(lastReadRef.current)
+      );
+    } catch {}
+  }, []);
+  const markRead = useCallback(
+    (key: string) => {
+      lastReadRef.current[key] = new Date().toISOString();
+      persistLastRead();
+    },
+    [persistLastRead]
+  );
+
+  // v6: браузерное уведомление (работает, когда вкладка в фоне)
+  const notifyBrowser = useCallback((title: string, body: string) => {
+    if (typeof window === "undefined") return;
+    if (typeof Notification === "undefined") return;
+    if (Notification.permission !== "granted") return;
+    if (!document.hidden) return;
+    const show = () =>
+      navigator.serviceWorker?.ready
+        .then((reg) =>
+          reg.showNotification(title, {
+            body,
+            tag: `cordly-${Date.now()}`,
+            data: { url: "/" },
+          } as NotificationOptions)
+        )
+        .catch(() => {
+          try {
+            new Notification(title, { body });
+          } catch {}
+        });
+    if ("serviceWorker" in navigator) void show();
+    else {
+      try {
+        new Notification(title, { body });
+      } catch {}
+    }
+  }, []);
+
+  useEffect(() => {
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+  }, []);
   const makeTempId = () =>
     "temp-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
 
@@ -228,10 +536,21 @@ export function CordlyApp() {
       return null;
     }
     let target: Server | null = null;
-    const { data: rpcData } = await supabase.rpc("server_by_invite", {
+    // v6: RPC с проверкой лимита/ срока инвайта и бана (если функция есть)
+    let inviteCheckedByRpc = false;
+    const { data: limitedData } = await supabase.rpc("use_server_invite", {
       code,
     });
-    target = (rpcData?.[0] as Server | undefined) ?? null;
+    if (limitedData && (limitedData as Server[]).length > 0) {
+      target = (limitedData as Server[])[0];
+      inviteCheckedByRpc = true;
+    }
+    if (!target) {
+      const { data: rpcData } = await supabase.rpc("server_by_invite", {
+        code,
+      });
+      target = (rpcData?.[0] as Server | undefined) ?? null;
+    }
     if (!target) {
       const { data } = await supabase
         .from("servers")
@@ -242,9 +561,22 @@ export function CordlyApp() {
     }
     if (!target) {
       notify(
-        "Сервер по этой ссылке не найден. Проверь ссылку (нужен публичный адрес сайта, не localhost) или выполни upgrade_v5.sql"
+        "Сервер по этой ссылке не найден, инвайт истёк/исчерпан или ты забанен на этом сервере. Проверь ссылку или выполни upgrade_v6.sql"
       );
       return null;
+    }
+    if (!inviteCheckedByRpc) {
+      // Страховка до v6-RPC: забанен?
+      const { data: banRow } = await supabase
+        .from("server_bans")
+        .select("id")
+        .eq("server_id", target.id)
+        .eq("user_id", userId)
+        .maybeSingle();
+      if (banRow) {
+        notify("Ты забанен на этом сервере — вступление невозможно");
+        return null;
+      }
     }
 
     const { data: existingMember } = await supabase
@@ -283,28 +615,92 @@ export function CordlyApp() {
     return target;
   };
 
-  // --- DM-звонки ---
+  // --- DM-звонки (и групповые) ---
   const dmRoomName = (a: string, b: string) =>
     `dm-${[a, b].sort().join("-")}`;
 
+  const clearOutgoingTimeout = () => {
+    if (outgoingTimeoutRef.current) {
+      clearTimeout(outgoingTimeoutRef.current);
+      outgoingTimeoutRef.current = null;
+    }
+  };
+
   const endDmCall = async () => {
-    const signalId = currentCallSignalRef.current;
+    const room = dmCallRoomRef.current;
+    const wasConnected = dmCallConnectedRef.current;
+    dmCallRoomRef.current = null;
+    dmCallConnectedRef.current = false;
     currentCallSignalRef.current = null;
+    clearOutgoingTimeout();
+    stopAllRings();
+    setDmCallRoom(null);
     setDmCallUserId(null);
+    setDmCallTitle("");
     setDmCallWithVideo(false);
+    setDmCallMinimized(false);
     setVoiceDeafened(false);
     setVoiceMuted(false);
-    if (signalId) {
-      await supabase.from("call_signals").delete().eq("id", signalId);
+    if (wasConnected) sounds.callEnded();
+    if (room && session?.user) {
+      const myId = session.user.id;
+      await supabase
+        .from("call_signals")
+        .delete()
+        .eq("room_name", room)
+        .eq("caller_id", myId);
+      await supabase
+        .from("call_signals")
+        .delete()
+        .eq("room_name", room)
+        .eq("callee_id", myId);
     }
+  };
+
+  const scheduleOutgoingTimeout = () => {
+    clearOutgoingTimeout();
+    // Долгий «дискордовый» звонок: гудки идут до 90 секунд, пока не ответят
+    outgoingTimeoutRef.current = setTimeout(() => {
+      if (!dmCallConnectedRef.current) {
+        stopOutgoingRing();
+        sounds.declined();
+        notify("Собеседник не ответил за 90 секунд — звонок завершён");
+        void endDmCall();
+      }
+    }, 90000);
+  };
+
+  const beginCallLocal = (room: string, otherId: string | null, title: string, withVideo: boolean) => {
+    dmCallRoomRef.current = room;
+    dmCallConnectedRef.current = false;
+    setActiveVoiceChannel(null);
+    setVoiceMembers([]);
+    setViewVoiceStage(false);
+    setMode("dm");
+    setViewSaved(false);
+    if (otherId) setActiveDmUserId(otherId);
+    setDmCallRoom(room);
+    setDmCallUserId(otherId);
+    setDmCallTitle(title);
+    setDmCallWithVideo(withVideo);
+    setDmCallMinimized(false);
+    setVoiceDeafened(false);
+    setVoiceMuted(false);
+    startOutgoingRing();
+    scheduleOutgoingTimeout();
   };
 
   const startDmCall = async (withVideo = false, targetUserId?: string) => {
     const otherId = targetUserId ?? activeDmUserId;
     if (!session?.user || !otherId) return;
     if (otherId === session.user.id) return;
-    if (currentCallSignalRef.current) await endDmCall();
+    if (blockedRef.current.includes(otherId)) {
+      notify("Этот пользователь заблокирован тобой — сначала разблокируй его");
+      return;
+    }
+    if (currentCallSignalRef.current || dmCallRoomRef.current) await endDmCall();
     if (incomingCall?.caller_id === otherId) {
+      stopIncomingRing();
       await supabase
         .from("call_signals")
         .update({ status: "declined" })
@@ -331,16 +727,43 @@ export function CordlyApp() {
         `Звонок начнётся у тебя, но собеседник его не увидит (выполни upgrade_v5.sql): ${error.message}`
       );
     }
-    setActiveVoiceChannel(null);
-    setVoiceMembers([]);
-    setViewVoiceStage(false);
-    setMode("dm");
-    setActiveDmUserId(otherId);
-    setDmCallUserId(otherId);
-    setDmCallWithVideo(withVideo);
-    setVoiceDeafened(false);
-    setVoiceMuted(false);
-    sounds.joinVoice();
+    const other = profilesRef.current.find((p) => p.id === otherId);
+    beginCallLocal(roomName, otherId, other?.display_name ?? "Личный звонок", withVideo);
+  };
+
+  // Групповой звонок: одна комната на всех участников (mesh)
+  const startGroupCall = async (otherIds: string[]) => {
+    if (!session?.user || otherIds.length === 0) return;
+    const others = otherIds.filter(
+      (id) =>
+        id !== session.user.id && !blockedRef.current.includes(id)
+    );
+    if (others.length === 0) return;
+    if (currentCallSignalRef.current || dmCallRoomRef.current) await endDmCall();
+    const allIds = [session.user.id, ...others].sort();
+    const roomName = `grp-${allIds.join("-")}`;
+    const rows = others.map((calleeId) => ({
+      caller_id: session.user.id,
+      callee_id: calleeId,
+      room_name: roomName,
+      status: "calling" as const,
+    }));
+    const { data, error } = await supabase
+      .from("call_signals")
+      .upsert(rows, { onConflict: "caller_id,callee_id" })
+      .select();
+    if (data && data.length > 0) currentCallSignalRef.current = data[0].id;
+    if (error) {
+      notify(`Групповой звонок не ушёл (выполни upgrade_v5.sql): ${error.message}`);
+      return;
+    }
+    const title =
+      others
+        .map((id) => profilesRef.current.find((p) => p.id === id)?.display_name ?? "Друг")
+        .join(", ") || "Групповой звонок";
+    setShowGroupCall(false);
+    setGroupSelected([]);
+    beginCallLocal(roomName, null, title, false);
   };
 
   const acceptIncomingCall = async () => {
@@ -352,6 +775,7 @@ export function CordlyApp() {
       await endDmCall();
     }
     const callerId = incomingCall.caller_id;
+    const room = incomingCall.room_name;
     const { data, error } = await supabase
       .from("call_signals")
       .update({ status: "accepted" })
@@ -364,22 +788,33 @@ export function CordlyApp() {
       notify(`Не удалось принять звонок: ${error.message}`);
       return;
     }
+    stopIncomingRing();
+    clearOutgoingTimeout();
+    dmCallRoomRef.current = room;
+    const isGroup = room.startsWith("grp-");
+    const caller = profilesRef.current.find((p) => p.id === callerId);
     setIncomingCall(null);
     setActiveVoiceChannel(null);
     setVoiceMembers([]);
     setViewVoiceStage(false);
     setMode("dm");
-    setActiveDmUserId(callerId);
-    setDmCallUserId(callerId);
+    setViewSaved(false);
+    if (!isGroup) setActiveDmUserId(callerId);
+    setDmCallRoom(room);
+    setDmCallUserId(isGroup ? null : callerId);
+    setDmCallTitle(
+      isGroup ? "Групповой звонок" : caller?.display_name ?? "Личный звонок"
+    );
     setDmCallWithVideo(false);
+    setDmCallMinimized(false);
     setVoiceDeafened(false);
     setVoiceMuted(false);
-    sounds.joinVoice();
   };
 
   const declineIncomingCall = async () => {
     if (!incomingCall) return;
     const signalId = incomingCall.id;
+    stopIncomingRing();
     setIncomingCall(null);
     const { error } = await supabase
       .from("call_signals")
@@ -389,6 +824,27 @@ export function CordlyApp() {
       await supabase.from("call_signals").delete().eq("id", signalId);
     }
   };
+
+  // Длинный входящий рингтон: играет, пока звонок висит на экране
+  useEffect(() => {
+    if (incomingCall) startIncomingRing();
+    else stopIncomingRing();
+  }, [incomingCall]);
+
+  useEffect(() => {
+    return () => {
+      stopAllRings();
+      clearOutgoingTimeout();
+    };
+  }, []);
+
+  // Первый собеседник реально соединился: стоп гудки, таймаут не нужен
+  const handleFirstRemoteConnected = useCallback(() => {
+    dmCallConnectedRef.current = true;
+    stopOutgoingRing();
+    clearOutgoingTimeout();
+    sounds.callConnected();
+  }, []);
 
   // 1. Auth
   useEffect(() => {
@@ -414,8 +870,20 @@ export function CordlyApp() {
       setServerMembers([]);
       setMembershipRows([]);
       setDmCallUserId(null);
+      setDmCallRoom(null);
+      setDmCallTitle("");
+      setDmCallMinimized(false);
       setIncomingCall(null);
+      setPopoutUserId(null);
+      setNotesMap({});
+      setBlockedIds([]);
+      setSavedItems([]);
+      setUnreadChannels({});
+      setUnreadDms({});
+      dmCallRoomRef.current = null;
+      dmCallConnectedRef.current = false;
       currentCallSignalRef.current = null;
+      stopAllRings();
       return;
     }
 
@@ -445,6 +913,31 @@ export function CordlyApp() {
 
       if (allProfiles) setProfiles(allProfiles as Profile[]);
       if (friendRows) setFriendships(friendRows as Friendship[]);
+
+      // v6: мои заметки, блокировки и сохранённые сообщения (если v6 не выполнена — тихо пусто)
+      const [notesRes, blocksRes, savedRes] = await Promise.all([
+        supabase.from("user_notes").select("*").eq("user_id", myId),
+        supabase.from("user_blocks").select("*").eq("blocker_id", myId),
+        supabase
+          .from("saved_items")
+          .select("*")
+          .eq("user_id", myId)
+          .order("created_at", { ascending: false })
+          .limit(200),
+      ]);
+      if (notesRes.data) {
+        const map: Record<string, string> = {};
+        (notesRes.data as UserNote[]).forEach((n) => {
+          map[n.target_id] = n.note;
+        });
+        setNotesMap(map);
+      }
+      if (blocksRes.data) {
+        setBlockedIds(
+          (blocksRes.data as UserBlock[]).map((b) => b.blocked_id)
+        );
+      }
+      if (savedRes.data) setSavedItems(savedRes.data as SavedItem[]);
 
       const list = (srvList ?? []) as Server[];
       setServers(list);
@@ -542,7 +1035,15 @@ export function CordlyApp() {
         .order("created_at", { ascending: false })
         .limit(1)
         .maybeSingle();
-      if (!cancelled && data) setIncomingCall(data as CallSignal);
+      if (!cancelled && data) {
+        const row = data as CallSignal;
+        const fresh =
+          !row.created_at ||
+          Date.now() - new Date(row.created_at).getTime() < 2 * 60 * 1000;
+        if (fresh && !blockedRef.current.includes(row.caller_id)) {
+          setIncomingCall(row);
+        }
+      }
     })();
 
     const sub = supabase
@@ -553,8 +1054,21 @@ export function CordlyApp() {
         (p) => {
           const row = p.new as CallSignal;
           if (row.callee_id === myId && row.status === "calling") {
+            if (blockedRef.current.includes(row.caller_id)) {
+              void supabase
+                .from("call_signals")
+                .update({ status: "declined" })
+                .eq("id", row.id);
+              return;
+            }
             setIncomingCall(row);
-            sounds.message();
+            const callerName =
+              profilesRef.current.find((pr) => pr.id === row.caller_id)
+                ?.display_name ?? "Пользователь";
+            notifyBrowser(
+              "📞 Входящий звонок",
+              `${callerName} звонит вам в Cordly`
+            );
           }
         }
       )
@@ -563,13 +1077,23 @@ export function CordlyApp() {
         { event: "UPDATE", schema: "public", table: "call_signals" },
         (p) => {
           const row = p.new as CallSignal;
-          if (
-            row.caller_id === myId &&
-            row.status === "declined" &&
-            currentCallSignalRef.current === row.id
-          ) {
-            notify("Собеседник отклонил звонок");
-            void endDmCall();
+          if (row.caller_id === myId && row.status === "declined") {
+            const isGroup = (row.room_name || "").startsWith("grp-");
+            if (isGroup) {
+              if (dmCallRoomRef.current === row.room_name) {
+                const who =
+                  profilesRef.current.find((pr) => pr.id === row.callee_id)
+                    ?.display_name ?? "Участник";
+                notify(`${who} отклонил групповой звонок`);
+              }
+              return;
+            }
+            if (currentCallSignalRef.current === row.id) {
+              stopOutgoingRing();
+              sounds.declined();
+              notify("Собеседник отклонил звонок");
+              void endDmCall();
+            }
           }
         }
       )
@@ -647,6 +1171,28 @@ export function CordlyApp() {
             const author =
               profilesRef.current.find((pr) => pr.id === newRow.author_id) ??
               null;
+            if (
+              newRow.thread_root_id &&
+              threadRootRef.current === newRow.thread_root_id
+            ) {
+              setThreadMessages((prevT) => {
+                if (prevT.some((m) => m.id === newRow.id)) return prevT;
+                const tIdx = prevT.findIndex(
+                  (m) =>
+                    pendingTempsRef.current.has(m.id) &&
+                    m.author_id === newRow.author_id &&
+                    m.content === newRow.content
+                );
+                const withAuthor = { ...newRow, profiles: author };
+                if (tIdx >= 0) {
+                  pendingTempsRef.current.delete(prevT[tIdx].id);
+                  const copy = [...prevT];
+                  copy[tIdx] = withAuthor;
+                  return copy;
+                }
+                return [...prevT, withAuthor];
+              });
+            }
             return [...prev, { ...newRow, profiles: author }];
           });
         }
@@ -664,7 +1210,15 @@ export function CordlyApp() {
           setMessages((prev) =>
             prev.map((m) =>
               m.id === u.id
-                ? { ...m, content: u.content, edited: u.edited, reactions: u.reactions }
+                ? {
+                    ...m,
+                    content: u.content,
+                    edited: u.edited,
+                    reactions: u.reactions,
+                    pinned: u.pinned ?? m.pinned,
+                    poll: u.poll ?? m.poll,
+                    thread_root_id: u.thread_root_id ?? m.thread_root_id,
+                  }
                 : m
             )
           );
@@ -751,7 +1305,11 @@ export function CordlyApp() {
         (p) => {
           const row = p.new as DirectMessage;
           setDms((prev) =>
-            prev.map((m) => (m.id === row.id ? { ...m, reactions: row.reactions } : m))
+            prev.map((m) =>
+              m.id === row.id
+                ? { ...m, reactions: row.reactions, pinned: row.pinned ?? m.pinned, poll: row.poll ?? m.poll }
+                : m
+            )
           );
         }
       )
@@ -803,6 +1361,440 @@ export function CordlyApp() {
       supabase.removeChannel(sub);
     };
   }, [session]);
+
+  // v6: живые профили (статусы/кастом-статусы/био обновляются у всех без перезагрузки)
+  useEffect(() => {
+    if (!session?.user) return;
+    const myId = session.user.id;
+    const sub = supabase
+      .channel(`profiles-live:${myId}`)
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "profiles" },
+        (p) => {
+          const row = p.new as Profile;
+          setProfiles((prev) =>
+            prev.map((pr) => (pr.id === row.id ? { ...pr, ...row } : pr))
+          );
+          setMe((cur) => (cur && cur.id === row.id ? { ...cur, ...row } : cur));
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "profiles" },
+        (p) => {
+          const row = p.new as Profile;
+          setProfiles((prev) =>
+            prev.some((pr) => pr.id === row.id) ? prev : [...prev, row]
+          );
+        }
+      )
+      .subscribe();
+    return () => {
+      supabase.removeChannel(sub);
+    };
+  }, [session]);
+
+  // v6: метаданные всех моих каналов (для бейджей непрочитанного)
+  useEffect(() => {
+    if (!session?.user || servers.length === 0) {
+      setAllChannelMeta([]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const { data } = await supabase
+        .from("channels")
+        .select("id,server_id,type,name")
+        .in(
+          "server_id",
+          servers.map((s) => s.id)
+        );
+      if (!cancelled && data) setAllChannelMeta(data as typeof allChannelMeta);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [session, servers]);
+
+  // v6: первичный подсчёт непрочитанных + отметка активного как прочитанного
+  useEffect(() => {
+    if (!session?.user) return;
+    const myId = session.user.id;
+    let cancelled = false;
+    (async () => {
+      const textIds = allChannelMeta
+        .filter((c) => c.type === "text")
+        .map((c) => c.id);
+      const firstRun = !lastReadInitializedRef.current;
+      if (firstRun) {
+        textIds.concat(myId);
+        textIds.forEach((id) => {
+          lastReadRef.current[`ch:${id}`] = new Date().toISOString();
+        });
+        lastReadRef.current[`dm-all`] = new Date().toISOString();
+        persistLastRead();
+        lastReadInitializedRef.current = true;
+      }
+      if (textIds.length > 0) {
+        const { data } = await supabase
+          .from("messages")
+          .select("channel_id,created_at,author_id")
+          .in("channel_id", textIds)
+          .neq("author_id", myId)
+          .order("created_at", { ascending: false })
+          .limit(800);
+        if (!cancelled && data) {
+          const counts: Record<string, number> = {};
+          (data as { channel_id: string; created_at: string }[]).forEach(
+            (m) => {
+              const since = lastReadRef.current[`ch:${m.channel_id}`];
+              if (!since || m.created_at > since) {
+                counts[m.channel_id] = (counts[m.channel_id] ?? 0) + 1;
+              }
+            }
+          );
+          setUnreadChannels(counts);
+        }
+      }
+      const { data: dmData } = await supabase
+        .from("direct_messages")
+        .select("sender_id,created_at")
+        .eq("receiver_id", myId)
+        .order("created_at", { ascending: false })
+        .limit(300);
+      if (!cancelled && dmData) {
+        const counts: Record<string, number> = {};
+        (dmData as { sender_id: string; created_at: string }[]).forEach((m) => {
+          const since = lastReadRef.current[`dm:${m.sender_id}`];
+          if (!since || m.created_at > since) {
+            counts[m.sender_id] = (counts[m.sender_id] ?? 0) + 1;
+          }
+        });
+        setUnreadDms(counts);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [session, allChannelMeta, persistLastRead]);
+
+  // v6: текущий разговор помечаем прочитанным
+  useEffect(() => {
+    if (mode === "server" && activeChannelId) {
+      markRead(`ch:${activeChannelId}`);
+      setUnreadChannels((prev) => {
+        if (!prev[activeChannelId]) return prev;
+        const next = { ...prev };
+        delete next[activeChannelId];
+        return next;
+      });
+    }
+    if (mode === "dm" && activeDmUserId) {
+      markRead(`dm:${activeDmUserId}`);
+      setUnreadDms((prev) => {
+        if (!prev[activeDmUserId]) return prev;
+        const next = { ...prev };
+        delete next[activeDmUserId];
+        return next;
+      });
+    }
+  }, [mode, activeChannelId, activeDmUserId, markRead]);
+
+  // v6: глобальный realtime непрочитанных (сообщения вне текущего экрана)
+  useEffect(() => {
+    if (!session?.user) return;
+    const myId = session.user.id;
+    const sub = supabase
+      .channel(`unread-live:${myId}`)
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "messages" },
+        (p) => {
+          const row = p.new as Message;
+          if (row.author_id === myId) return;
+          if (blockedRef.current.includes(row.author_id)) return;
+          const viewing =
+            modeRef.current === "server" &&
+            activeChannelRef.current === row.channel_id;
+          if (viewing) {
+            markRead(`ch:${row.channel_id}`);
+            return;
+          }
+          setUnreadChannels((prev) => ({
+            ...prev,
+            [row.channel_id]: (prev[row.channel_id] ?? 0) + 1,
+          }));
+          const authorName =
+            profilesRef.current.find((pr) => pr.id === row.author_id)
+              ?.display_name ?? "Пользователь";
+          const myName =
+            profilesRef.current.find((pr) => pr.id === myId)?.display_name ?? "";
+          const mentionsMe =
+            (myName &&
+              row.content.toLowerCase().includes(`@${myName.toLowerCase()}`)) ||
+            row.content.includes("@everyone");
+          if (mentionsMe) sounds.mention();
+          notifyBrowser(
+            mentionsMe ? "💬 Вас упомянули" : "💬 Новое сообщение",
+            `${authorName}: ${row.content.slice(0, 80)}`
+          );
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "direct_messages" },
+        (p) => {
+          const row = p.new as DirectMessage;
+          if (row.sender_id === myId) return;
+          if (blockedRef.current.includes(row.sender_id)) return;
+          const viewing =
+            modeRef.current === "dm" &&
+            activeDmRef.current === row.sender_id;
+          if (viewing) {
+            markRead(`dm:${row.sender_id}`);
+            return;
+          }
+          setUnreadDms((prev) => ({
+            ...prev,
+            [row.sender_id]: (prev[row.sender_id] ?? 0) + 1,
+          }));
+          const authorName =
+            profilesRef.current.find((pr) => pr.id === row.sender_id)
+              ?.display_name ?? "Пользователь";
+          notifyBrowser(
+            "💬 Личное сообщение",
+            `${authorName}: ${row.content.slice(0, 80)}`
+          );
+        }
+      )
+      .subscribe();
+    return () => {
+      supabase.removeChannel(sub);
+    };
+  }, [session, markRead, notifyBrowser]);
+
+  // v6: typing-индикатор (Realtime broadcast по каналу разговора)
+  useEffect(() => {
+    if (!session?.user) {
+      setTypingUsers({});
+      return;
+    }
+    const myId = session.user.id;
+    let key: string | null = null;
+    if (mode === "dm" && activeDmUserId) {
+      key = dmRoomName(myId, activeDmUserId);
+    } else if (mode === "server" && activeChannelId) {
+      key = activeChannelId;
+    }
+    setTypingUsers({});
+    if (!key) return;
+    const ch = supabase.channel(`typing:${key}`, {
+      config: { broadcast: { self: false } },
+    });
+    typingChannelRef.current = ch;
+    ch.on("broadcast", { event: "typing" }, ({ payload }) => {
+      const pl = payload as {
+        userId?: string;
+        name?: string;
+        typing?: boolean;
+      };
+      if (!pl.userId || pl.userId === myId) return;
+      if (pl.typing) {
+        setTypingUsers((prev) => ({
+          ...prev,
+          [pl.userId as string]: {
+            name: pl.name ?? "Пользователь",
+            exp: Date.now() + 4000,
+          },
+        }));
+      } else {
+        setTypingUsers((prev) => {
+          const next = { ...prev };
+          delete next[pl.userId as string];
+          return next;
+        });
+      }
+    }).subscribe();
+    return () => {
+      typingChannelRef.current = null;
+      void supabase.removeChannel(ch);
+    };
+  }, [session, mode, activeChannelId, activeDmUserId]);
+
+  // v6: чистка истёкших typing
+  useEffect(() => {
+    const id = setInterval(() => {
+      setTypingUsers((prev) => {
+        const now = Date.now();
+        const next: typeof prev = {};
+        let changed = false;
+        Object.entries(prev).forEach(([k, v]) => {
+          if (v.exp > now) next[k] = v;
+          else changed = true;
+        });
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  const broadcastTyping = useCallback(
+    (typing: boolean) => {
+      if (!session?.user || !typingChannelRef.current) return;
+      const now = Date.now();
+      if (typing && now - lastTypingSentRef.current < 1800) return;
+      lastTypingSentRef.current = now;
+      void typingChannelRef.current.send({
+        type: "broadcast",
+        event: "typing",
+        payload: {
+          userId: session.user.id,
+          name: me?.display_name ?? "Пользователь",
+          typing,
+        },
+      });
+    },
+    [session, me]
+  );
+
+  // v6: роли/баны/эмодзи активного сервера + живые обновления прав
+  useEffect(() => {
+    if (!session?.user || !activeServerId) {
+      setServerRoles([]);
+      setServerBans([]);
+      setServerEmojis([]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const [rolesRes, bansRes, emojisRes] = await Promise.all([
+        supabase
+          .from("server_roles")
+          .select("*")
+          .eq("server_id", activeServerId)
+          .order("position"),
+        supabase.from("server_bans").select("*").eq("server_id", activeServerId),
+        supabase
+          .from("server_emojis")
+          .select("*")
+          .eq("server_id", activeServerId)
+          .order("created_at"),
+      ]);
+      if (cancelled) return;
+      if (rolesRes.data) setServerRoles(rolesRes.data as ServerRole[]);
+      if (bansRes.data) setServerBans(bansRes.data as ServerBan[]);
+      if (emojisRes.data) setServerEmojis(emojisRes.data as ServerEmoji[]);
+    })();
+    const applyMember = (row: ServerMember) => {
+      setServerMembers((prev) =>
+        prev.map((m) => (m.id === row.id ? { ...m, ...row } : m))
+      );
+      setMembershipRows((prev) =>
+        prev.map((m) => (m.id === row.id ? { ...m, ...row } : m))
+      );
+    };
+    const sub = supabase
+      .channel(`srvmod:${activeServerId}`)
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "server_members", filter: `server_id=eq.${activeServerId}` },
+        (p) => applyMember(p.new as ServerMember)
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "server_roles", filter: `server_id=eq.${activeServerId}` },
+        (p) => {
+          if (p.eventType === "DELETE") {
+            const id = (p.old as { id: string }).id;
+            setServerRoles((prev) => prev.filter((r) => r.id !== id));
+          } else {
+            const row = p.new as ServerRole;
+            setServerRoles((prev) =>
+              prev.some((r) => r.id === row.id)
+                ? prev.map((r) => (r.id === row.id ? row : r))
+                : [...prev, row]
+            );
+          }
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "server_bans", filter: `server_id=eq.${activeServerId}` },
+        (p) => {
+          if (p.eventType === "DELETE") {
+            const id = (p.old as { id: string }).id;
+            setServerBans((prev) => prev.filter((b) => b.id !== id));
+          } else {
+            const row = p.new as ServerBan;
+            setServerBans((prev) =>
+              prev.some((b) => b.id === row.id)
+                ? prev.map((b) => (b.id === row.id ? row : b))
+                : [...prev, row]
+            );
+          }
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "server_emojis", filter: `server_id=eq.${activeServerId}` },
+        (p) => {
+          if (p.eventType === "DELETE") {
+            const id = (p.old as { id: string }).id;
+            setServerEmojis((prev) => prev.filter((e) => e.id !== id));
+          } else {
+            const row = p.new as ServerEmoji;
+            setServerEmojis((prev) =>
+              prev.some((e) => e.id === row.id)
+                ? prev.map((e) => (e.id === row.id ? row : e))
+                : [...prev, row]
+            );
+          }
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "channels", filter: `server_id=eq.${activeServerId}` },
+        (p) => {
+          const row = p.new as Channel;
+          setChannels((prev) =>
+            prev.map((c) => (c.id === row.id ? { ...c, ...row } : c))
+          );
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "servers" },
+        (p) => {
+          const row = p.new as Server;
+          setServers((prev) =>
+            prev.map((s) => (s.id === row.id ? { ...s, ...row } : s))
+          );
+        }
+      )
+      .subscribe();
+    return () => {
+      cancelled = true;
+      supabase.removeChannel(sub);
+    };
+  }, [session, activeServerId]);
+
+  // v6: Ctrl+K — быстрый переход
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setShowQuickSwitch(true);
+      }
+      if (e.key === "Escape") {
+        setShowQuickSwitch(false);
+        setPopoutUserId(null);
+        setShowStatusMenu(false);
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, []);
 
   // 6. Realtime servers & channels
   useEffect(() => {
@@ -993,6 +1985,8 @@ export function CordlyApp() {
         name: newChannelName.trim(),
         type: newChannelType,
         position: channels.length,
+        category: newChannelCategory.trim(),
+        slowmode: newChannelType === "text" ? parseInt(newChannelSlowmode, 10) || 0 : 0,
       })
       .select()
       .single();
@@ -1007,6 +2001,8 @@ export function CordlyApp() {
       if (ch.type === "text") setActiveChannelId(ch.id);
     }
     setNewChannelName("");
+    setNewChannelCategory("");
+    setNewChannelSlowmode("0");
     setShowChannelModal(false);
   };
 
@@ -1030,14 +2026,14 @@ export function CordlyApp() {
     }
   };
 
-  const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !session?.user) return;
-    e.target.value = "";
-    const url = await uploadChatImage(file);
-    if (!url) return;
-
+  // Отправка уже загруженного изображения/гифки в текущий разговор
+  const sendImageUrl = async (url: string) => {
+    if (!session?.user) return;
     if (mode === "dm" && activeDmUserId) {
+      if (blockedRef.current.includes(activeDmUserId)) {
+        notify("Этот пользователь заблокирован тобой");
+        return;
+      }
       const tempId = makeTempId();
       pendingTempsRef.current.add(tempId);
       setDms((prev) => [
@@ -1119,10 +2115,48 @@ export function CordlyApp() {
     }
   };
 
+  const sendImageFile = async (file: File) => {
+    if (!session?.user) return;
+    const url = await uploadChatImage(file);
+    if (!url) return;
+    await sendImageUrl(url);
+  };
+
+  const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !session?.user) return;
+    e.target.value = "";
+    await sendImageFile(file);
+  };
+
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     let text = msgText.trim();
     if (!text || !session?.user) return;
+    broadcastTyping(false);
+    if (mode === "dm" && activeDmUserId && blockedIds.includes(activeDmUserId)) {
+      notify("Этот пользователь заблокирован тобой — сначала разблокируй его");
+      return;
+    }
+    if (mode === "server" && activeChannelId) {
+      const myRow = serverMembers.find((m) => m.user_id === session.user.id);
+      if (myRow?.muted_until && new Date(myRow.muted_until).getTime() > Date.now()) {
+        notify(
+          `Ты замьючен до ${new Date(myRow.muted_until).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })} — писать нельзя`
+        );
+        return;
+      }
+      const chObj = channels.find((c) => c.id === activeChannelId);
+      const slowSec = chObj?.slowmode ?? 0;
+      if (chObj && slowSec > 0 && !editingMsgId) {
+        const last = Number(localStorage.getItem(`cordly_slow:${activeChannelId}`) || 0);
+        const waitSec = Math.ceil(slowSec - (Date.now() - last) / 1000);
+        if (last && waitSec > 0) {
+          notify(`Slowmode: подожди ${waitSec} сек. перед следующим сообщением`);
+          return;
+        }
+      }
+    }
 
     if (mode === "dm") {
       if (!activeDmUserId) return;
@@ -1233,6 +2267,9 @@ export function CordlyApp() {
       notify(`Ошибка отправки: ${error.message}`);
     } else if (data) {
       pendingTempsRef.current.delete(tempId);
+      try {
+        localStorage.setItem(`cordly_slow:${activeChannelId}`, String(Date.now()));
+      } catch {}
       const real = data as Message;
       setMessages((prev) => {
         if (prev.some((m) => m.id === real.id)) {
@@ -1501,14 +2538,527 @@ export function CordlyApp() {
   const handleSignOut = async () => {
     if (!confirm("Точно ли вы хотите выйти из аккаунта?")) return;
     setActiveVoiceChannel(null);
+    stopAllRings();
+    clearOutgoingTimeout();
+    if (dmCallRoomRef.current || currentCallSignalRef.current) {
+      await endDmCall();
+    }
     const signalId = currentCallSignalRef.current;
     currentCallSignalRef.current = null;
     setDmCallUserId(null);
+    setDmCallRoom(null);
     setIncomingCall(null);
     if (signalId) {
       await supabase.from("call_signals").delete().eq("id", signalId);
     }
     await supabase.auth.signOut();
+  };
+
+  // ---------- v6: профиль-попап, заметки, блокировки ----------
+  const openPopout = (userId: string) => {
+    setPopoutUserId(userId);
+    setNoteDraft(notesMap[userId] ?? "");
+    setShowStatusMenu(false);
+  };
+
+  const setMyStatus = async (status: UserStatus, custom?: string) => {
+    if (!session?.user) return;
+    const nextCustom = custom ?? me?.custom_status ?? "";
+    setMe((cur) =>
+      cur ? { ...cur, status, custom_status: nextCustom } : cur
+    );
+    setProfiles((prev) =>
+      prev.map((pr) =>
+        pr.id === session.user.id
+          ? { ...pr, status, custom_status: nextCustom }
+          : pr
+      )
+    );
+    const { error } = await supabase
+      .from("profiles")
+      .update({ status, custom_status: nextCustom })
+      .eq("id", session.user.id);
+    if (error) {
+      notify(`Не удалось изменить статус: ${error.message}`);
+    }
+  };
+
+  const saveNoteFor = async (targetId: string) => {
+    if (!session?.user) return;
+    const note = noteDraft.trim();
+    const { data, error } = await supabase
+      .from("user_notes")
+      .upsert(
+        { user_id: session.user.id, target_id: targetId, note },
+        { onConflict: "user_id,target_id" }
+      )
+      .select()
+      .single();
+    if (error) {
+      notify(`Заметка не сохранилась (выполни upgrade_v6.sql): ${error.message}`);
+      return;
+    }
+    if (data) {
+      setNotesMap((prev) => ({ ...prev, [targetId]: (data as UserNote).note }));
+      notify("Заметка сохранена — её видишь только ты", "ok");
+    }
+  };
+
+  const toggleBlockUser = async (targetId: string) => {
+    if (!session?.user) return;
+    const isBlocked = blockedIds.includes(targetId);
+    if (isBlocked) {
+      setBlockedIds((prev) => prev.filter((id) => id !== targetId));
+      const { error } = await supabase
+        .from("user_blocks")
+        .delete()
+        .eq("blocker_id", session.user.id)
+        .eq("blocked_id", targetId);
+      if (error) {
+        setBlockedIds((prev) => [...prev, targetId]);
+        notify(`Не удалось разблокировать (выполни upgrade_v6.sql): ${error.message}`);
+      } else {
+        notify("Пользователь разблокирован", "ok");
+      }
+    } else {
+      setBlockedIds((prev) => [...prev, targetId]);
+      const { error } = await supabase
+        .from("user_blocks")
+        .insert({ blocker_id: session.user.id, blocked_id: targetId });
+      if (error) {
+        setBlockedIds((prev) => prev.filter((id) => id !== targetId));
+        notify(`Не удалось заблокировать (выполни upgrade_v6.sql): ${error.message}`);
+      } else {
+        notify("Пользователь заблокирован: его сообщения, звонки и заявки скрыты", "ok");
+      }
+    }
+  };
+
+  // ---------- v6: сохранённое ----------
+  const isSaved = (refId: string) => savedItems.some((s) => s.ref_id === refId);
+
+  const toggleSaveItem = async (
+    kind: "message" | "dm",
+    refId: string,
+    snapshot: {
+      content: string;
+      author_name: string;
+      channel_id?: string | null;
+      dm_user_id?: string | null;
+    }
+  ) => {
+    if (!session?.user) return;
+    const existing = savedItems.find((x) => x.ref_id === refId);
+    if (existing) {
+      setSavedItems((prev) => prev.filter((x) => x.id !== existing.id));
+      const { error } = await supabase
+        .from("saved_items")
+        .delete()
+        .eq("id", existing.id);
+      if (error) notify(`Сохранённое (выполни upgrade_v6.sql): ${error.message}`);
+      return;
+    }
+    const { data, error } = await supabase
+      .from("saved_items")
+      .insert({
+        user_id: session.user.id,
+        kind,
+        ref_id: refId,
+        channel_id: snapshot.channel_id ?? null,
+        dm_user_id: snapshot.dm_user_id ?? null,
+        content: snapshot.content.slice(0, 300),
+        author_name: snapshot.author_name,
+      })
+      .select()
+      .single();
+    if (error) {
+      notify(`Не удалось сохранить (выполни upgrade_v6.sql): ${error.message}`);
+      return;
+    }
+    if (data) {
+      setSavedItems((prev) => [data as SavedItem, ...prev]);
+      notify("Добавлено в 🔖 Сохранённое", "ok");
+    }
+  };
+
+  // ---------- v6: закрепы ----------
+  const togglePin = async (kind: "message" | "dm", id: string, cur: boolean) => {
+    const apply = (val: boolean) => {
+      if (kind === "dm") {
+        setDms((prev) => prev.map((m) => (m.id === id ? { ...m, pinned: val } : m)));
+      } else {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === id ? { ...m, pinned: val } : m))
+        );
+      }
+    };
+    apply(!cur);
+    const table = kind === "dm" ? "direct_messages" : "messages";
+    const { error } = await supabase.from(table).update({ pinned: !cur }).eq("id", id);
+    if (error) {
+      apply(cur);
+      notify(`Закреп не работает (выполни upgrade_v6.sql): ${error.message}`);
+    }
+  };
+
+  // ---------- v6: опросы ----------
+  const createPollMessage = async () => {
+    if (!session?.user) return;
+    const question = pollQuestion.trim();
+    const options = pollOptions.map((o) => o.trim()).filter(Boolean);
+    if (!question || options.length < 2) {
+      notify("Заполни вопрос и минимум два варианта опроса");
+      return;
+    }
+    const poll: PollData = { question, options, votes: {} };
+    if (mode === "dm" && activeDmUserId) {
+      const receiverId = activeDmUserId;
+      const { data, error } = await supabase
+        .from("direct_messages")
+        .insert({ sender_id: session.user.id, receiver_id: receiverId, content: question, poll })
+        .select()
+        .single();
+      if (error) {
+        notify(`Опросы требуют upgrade_v6.sql: ${error.message}`);
+        return;
+      }
+      if (data) setDms((prev) => [...prev, data as DirectMessage]);
+    } else if (activeChannelId) {
+      const { data, error } = await supabase
+        .from("messages")
+        .insert({ channel_id: activeChannelId, author_id: session.user.id, content: question, poll })
+        .select("*, profiles(*)")
+        .single();
+      if (error) {
+        notify(`Опросы требуют upgrade_v6.sql: ${error.message}`);
+        return;
+      }
+      if (data) setMessages((prev) => [...prev, data as Message]);
+    }
+    broadcastTyping(false);
+    setPollQuestion("");
+    setPollOptions(["", ""]);
+    setPollMode(false);
+  };
+
+  const votePoll = async (
+    kind: "message" | "dm",
+    id: string,
+    poll: PollData,
+    optionIdx: number
+  ) => {
+    if (!session?.user) return;
+    const nextPoll: PollData = {
+      ...poll,
+      votes: { ...poll.votes, [session.user.id]: optionIdx },
+    };
+    const apply = (val: PollData) => {
+      if (kind === "dm") {
+        setDms((prev) => prev.map((m) => (m.id === id ? { ...m, poll: val } : m)));
+      } else {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === id ? { ...m, poll: val } : m))
+        );
+      }
+    };
+    apply(nextPoll);
+    const table = kind === "dm" ? "direct_messages" : "messages";
+    const { error } = await supabase.from(table).update({ poll: nextPoll }).eq("id", id);
+    if (error) {
+      apply(poll);
+      notify(`Голосование не работает (выполни upgrade_v6.sql): ${error.message}`);
+    }
+  };
+
+  // ---------- v6: треды ----------
+  const openThread = async (rootId: string) => {
+    setThreadRootId(rootId);
+    const parent = messages.find((m) => m.id === rootId);
+    if (parent) setThreadMessages([parent]);
+    const { data } = await supabase
+      .from("messages")
+      .select("*, profiles(*)")
+      .eq("thread_root_id", rootId)
+      .order("created_at", { ascending: true })
+      .limit(150);
+    if (data) {
+      setThreadMessages((prev) => {
+        const replies = data as Message[];
+        const merged = [...prev];
+        replies.forEach((r) => {
+          if (!merged.some((m) => m.id === r.id)) merged.push(r);
+        });
+        merged.sort(
+          (a, b) =>
+            new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+        );
+        return merged;
+      });
+    }
+  };
+
+  const sendThreadReply = async () => {
+    const text = threadText.trim();
+    if (!text || !session?.user || !threadRootId || !activeChannelId) return;
+    const rootId = threadRootId;
+    const tempId = makeTempId();
+    pendingTempsRef.current.add(tempId);
+    const optimistic: Message = {
+      id: tempId,
+      channel_id: activeChannelId,
+      author_id: session.user.id,
+      content: text,
+      image_url: null,
+      reactions: {},
+      edited: false,
+      thread_root_id: rootId,
+      created_at: new Date().toISOString(),
+      profiles: me,
+    };
+    setThreadMessages((prev) => [...prev, optimistic]);
+    setMessages((prev) => [...prev, optimistic]);
+    setThreadText("");
+    const { data, error } = await supabase
+      .from("messages")
+      .insert({
+        channel_id: activeChannelId,
+        author_id: session.user.id,
+        content: text,
+        thread_root_id: rootId,
+      })
+      .select("*, profiles(*)")
+      .single();
+    pendingTempsRef.current.delete(tempId);
+    if (error) {
+      setThreadMessages((prev) => prev.filter((m) => m.id !== tempId));
+      setMessages((prev) => prev.filter((m) => m.id !== tempId));
+      notify(`Треды требуют upgrade_v6.sql: ${error.message}`);
+      setThreadText(text);
+      return;
+    }
+    if (data) {
+      const real = data as Message;
+      setThreadMessages((prev) =>
+        prev.some((m) => m.id === real.id)
+          ? prev.filter((m) => m.id !== tempId)
+          : prev.map((m) => (m.id === tempId ? real : m))
+      );
+      setMessages((prev) =>
+        prev.some((m) => m.id === real.id)
+          ? prev.filter((m) => m.id !== tempId)
+          : prev.map((m) => (m.id === tempId ? real : m))
+      );
+    }
+  };
+
+  // ---------- v6: роли и модерация сервера ----------
+  const activeServerForMod =
+    servers.find((s) => s.id === activeServerId) ?? null;
+  const myMemberRow = session?.user
+    ? serverMembers.find((m) => m.user_id === session.user.id)
+    : undefined;
+  const myRoleObj = myMemberRow?.role_id
+    ? serverRoles.find((r) => r.id === myMemberRow.role_id)
+    : undefined;
+  const amServerOwner = !!activeServerForMod && !!session?.user && activeServerForMod.owner_id === session.user.id;
+  const hasPerm = (perm: string): boolean => {
+    if (amServerOwner) return true;
+    const perms = myRoleObj?.permissions ?? [];
+    return perms.includes("administrator") || perms.includes(perm);
+  };
+  const roleOfUser = (userId: string): ServerRole | undefined => {
+    const row = serverMembers.find((m) => m.user_id === userId);
+    if (!row?.role_id) return undefined;
+    return serverRoles.find((r) => r.id === row.role_id);
+  };
+  const memberNickname = (userId: string): string | undefined =>
+    serverMembers.find((m) => m.user_id === userId)?.nickname || undefined;
+  const memberMutedFor = (userId: string): Date | null => {
+    const row = serverMembers.find((m) => m.user_id === userId);
+    if (!row?.muted_until) return null;
+    const d = new Date(row.muted_until);
+    return d.getTime() > Date.now() ? d : null;
+  };
+  const isMeMuted = session?.user ? !!memberMutedFor(session.user.id) : false;
+
+  const updateMemberRow = async (
+    userId: string,
+    patch: Partial<ServerMember>,
+    actionLabel: string
+  ) => {
+    if (!activeServerForMod) return;
+    setServerMembers((prev) =>
+      prev.map((m) =>
+        m.user_id === userId && m.server_id === activeServerForMod.id
+          ? { ...m, ...patch }
+          : m
+      )
+    );
+    const { error } = await supabase
+      .from("server_members")
+      .update(patch)
+      .eq("server_id", activeServerForMod.id)
+      .eq("user_id", userId);
+    if (error) {
+      notify(`${actionLabel} (выполни upgrade_v6.sql): ${error.message}`);
+    }
+  };
+
+  const kickMember = async (userId: string) => {
+    if (!activeServerForMod || !session?.user) return;
+    const prof = profilesRef.current.find((p) => p.id === userId);
+    if (!confirm(`Кикнуть ${prof?.display_name ?? "пользователя"} с сервера «${activeServerForMod.name}»?`)) return;
+    setServerMembers((prev) => prev.filter((m) => m.user_id !== userId));
+    setMemberManageUserId(null);
+    const { error } = await supabase
+      .from("server_members")
+      .delete()
+      .eq("server_id", activeServerForMod.id)
+      .eq("user_id", userId);
+    if (error) notify(`Кик не сработал (выполни upgrade_v6.sql): ${error.message}`);
+    else notify("Участник кикнут", "ok");
+  };
+
+  const banMemberUser = async (userId: string) => {
+    if (!activeServerForMod || !session?.user) return;
+    const prof = profilesRef.current.find((p) => p.id === userId);
+    if (!confirm(`Забанить ${prof?.display_name ?? "пользователя"} на сервере «${activeServerForMod.name}»? Он не сможет вернуться по инвайту.`)) return;
+    setServerBans((prev) => [
+      ...prev,
+      {
+        id: `temp-${userId}`,
+        server_id: activeServerForMod.id,
+        user_id: userId,
+        reason: "",
+        banned_by: session.user.id,
+        created_at: new Date().toISOString(),
+      },
+    ]);
+    setServerMembers((prev) => prev.filter((m) => m.user_id !== userId));
+    setMemberManageUserId(null);
+    const { error } = await supabase.from("server_bans").insert({
+      server_id: activeServerForMod.id,
+      user_id: userId,
+      reason: "",
+      banned_by: session.user.id,
+    });
+    if (!error) {
+      await supabase
+        .from("server_members")
+        .delete()
+        .eq("server_id", activeServerForMod.id)
+        .eq("user_id", userId);
+    } else {
+      notify(`Бан не сработал (выполни upgrade_v6.sql): ${error.message}`);
+    }
+  };
+
+  const unbanUserById = async (banId: string) => {
+    const target = serverBans.find((b) => b.id === banId);
+    setServerBans((prev) => prev.filter((b) => b.id !== banId));
+    const { error } = await supabase.from("server_bans").delete().eq("id", banId);
+    if (error) {
+      if (target) setServerBans((prev) => [...prev, target]);
+      notify(`Разбан не сработал: ${error.message}`);
+    } else {
+      notify("Пользователь разбанен", "ok");
+    }
+  };
+
+  const createRole = async () => {
+    if (!activeServerForMod) return;
+    const name = newRoleName.trim();
+    if (!name) return;
+    const { data, error } = await supabase
+      .from("server_roles")
+      .insert({
+        server_id: activeServerForMod.id,
+        name,
+        color: newRoleColor,
+        permissions: newRolePerms,
+        position: serverRoles.length,
+      })
+      .select()
+      .single();
+    if (error) {
+      notify(`Роль не создалась (выполни upgrade_v6.sql): ${error.message}`);
+      return;
+    }
+    if (data) setServerRoles((prev) => [...prev, data as ServerRole]);
+    setNewRoleName("");
+    setNewRolePerms([]);
+    notify("Роль создана", "ok");
+  };
+
+  const deleteRoleById = async (roleId: string) => {
+    if (!confirm("Удалить эту роль? Участники с ней станут без роли.")) return;
+    setServerRoles((prev) => prev.filter((r) => r.id !== roleId));
+    const { error } = await supabase.from("server_roles").delete().eq("id", roleId);
+    if (error) notify(`Не удалось удалить роль: ${error.message}`);
+  };
+
+  const saveServerManageSettings = async () => {
+    if (!activeServerForMod) return;
+    const maxUses = parseInt(srvInviteMax, 10);
+    const days = parseInt(srvInviteDays, 10);
+    const patch: Record<string, unknown> = {
+      banner_url: srvBannerUrl.trim() || null,
+      welcome_text: srvWelcome.trim(),
+      rules_text: srvRules.trim(),
+      invite_max_uses: Number.isFinite(maxUses) && maxUses > 0 ? maxUses : null,
+      invite_expires_at:
+        Number.isFinite(days) && days > 0
+          ? new Date(Date.now() + days * 24 * 3600 * 1000).toISOString()
+          : null,
+    };
+    const { data, error } = await supabase
+      .from("servers")
+      .update(patch)
+      .eq("id", activeServerForMod.id)
+      .select()
+      .single();
+    if (error) {
+      notify(`Настройки сервера не сохранились (ты не владелец?): ${error.message}`);
+      return;
+    }
+    if (data) {
+      setServers((prev) =>
+        prev.map((s) => (s.id === data.id ? (data as Server) : s))
+      );
+    }
+    notify("Настройки сервера сохранены", "ok");
+  };
+
+  const addServerEmoji = async () => {
+    if (!activeServerForMod) return;
+    const name = emojiNameInput.trim().toLowerCase().replace(/[^a-z0-9_]/g, "");
+    const url = emojiUrlInput.trim();
+    if (!name || !url) {
+      notify("Укажи имя эмодзи (латиница/цифры/_) и ссылку на картинку");
+      return;
+    }
+    const { data, error } = await supabase
+      .from("server_emojis")
+      .insert({ server_id: activeServerForMod.id, name, url })
+      .select()
+      .single();
+    if (error) {
+      notify(`Эмодзи не добавился (выполни upgrade_v6.sql): ${error.message}`);
+      return;
+    }
+    if (data) setServerEmojis((prev) => [...prev, data as ServerEmoji]);
+    setEmojiNameInput("");
+    setEmojiUrlInput("");
+    notify("Эмодзи добавлено — вставляй в чат как :" + name + ":", "ok");
+  };
+
+  const deleteServerEmoji = async (emojiId: string) => {
+    setServerEmojis((prev) => prev.filter((e) => e.id !== emojiId));
+    const { error } = await supabase
+      .from("server_emojis")
+      .delete()
+      .eq("id", emojiId);
+    if (error) notify(`Не удалось удалить эмодзи: ${error.message}`);
   };
 
   if (!authReady) {
@@ -1619,13 +3169,116 @@ export function CordlyApp() {
   const textChannels = channels.filter((c) => c.type === "text");
   const voiceChannels = channels.filter((c) => c.type === "voice");
 
-  const filteredMessages = searchQuery.trim()
-    ? messages.filter((m) =>
-        m.content.toLowerCase().includes(searchQuery.toLowerCase())
-      )
-    : messages;
+  const filteredMessages = (
+    searchQuery.trim()
+      ? messages.filter((m) =>
+          m.content.toLowerCase().includes(searchQuery.toLowerCase())
+        )
+      : messages
+  ).filter(
+    (m) => !m.thread_root_id && !blockedIds.includes(m.author_id)
+  );
 
   const getProfile = (id: string) => profiles.find((p) => p.id === id);
+
+  // v6 производные значения для рендера
+  const myDisplayName = me?.display_name ?? "";
+  const serverEmojiMap: Record<string, string> = Object.fromEntries(
+    serverEmojis.map((e) => [e.name.toLowerCase(), e.url])
+  );
+  const totalDmUnread = Object.values(unreadDms).reduce((a, b) => a + b, 0);
+  const unreadForServer = (serverId: string) =>
+    allChannelMeta
+      .filter((c) => c.server_id === serverId && c.type === "text")
+      .reduce((sum, c) => sum + (unreadChannels[c.id] ?? 0), 0);
+  const groupByCategory = (list: Channel[]) => {
+    const groups: { category: string; items: Channel[] }[] = [];
+    list.forEach((c) => {
+      const cat = (c.category || "").trim();
+      let g = groups.find((x) => x.category === cat);
+      if (!g) {
+        g = { category: cat, items: [] };
+        groups.push(g);
+      }
+      g.items.push(c);
+    });
+    return groups;
+  };
+  const pinnedCurrent =
+    mode === "dm"
+      ? dms.filter((m) => m.pinned && !blockedIds.includes(m.sender_id))
+      : messages.filter((m) => m.pinned && !blockedIds.includes(m.author_id));
+  const typingNames = Object.entries(typingUsers)
+    .filter(([, v]) => v.exp > Date.now())
+    .map(([, v]) => v.name);
+  const popoutProfile = popoutUserId ? getProfile(popoutUserId) : undefined;
+  const popoutMutualServers = popoutProfile
+    ? servers.filter((srv) =>
+        membershipRows.some(
+          (m) => m.server_id === srv.id && m.user_id === popoutProfile.id
+        )
+      )
+    : [];
+  const memberManageProfile = memberManageUserId
+    ? getProfile(memberManageUserId)
+    : undefined;
+  const memberManageRow = memberManageUserId
+    ? serverMembers.find((m) => m.user_id === memberManageUserId)
+    : undefined;
+  const activeDmBlocked = !!(
+    activeDmUserId && blockedIds.includes(activeDmUserId)
+  );
+
+  // v6: карточка опроса (общая для ЛС и серверных сообщений)
+  const renderPollCard = (kind: "message" | "dm", m: Message | DirectMessage) => {
+    const poll = m.poll;
+    if (!poll) return null;
+    const total = Object.keys(poll.votes ?? {}).length;
+    const myVote = session?.user ? poll.votes?.[session.user.id] : undefined;
+    return (
+      <div className="mt-2 max-w-md rounded-2xl border border-indigo-400/25 bg-indigo-500/[0.08] p-3">
+        <div className="text-sm font-bold mb-2">📊 {poll.question}</div>
+        <div className="space-y-1.5">
+          {poll.options.map((opt, idx) => {
+            const count = Object.values(poll.votes ?? {}).filter(
+              (v) => v === idx
+            ).length;
+            const pct = total > 0 ? Math.round((count / total) * 100) : 0;
+            const mine = myVote === idx;
+            return (
+              <button
+                key={idx}
+                onClick={() => void votePoll(kind, m.id, poll, idx)}
+                className={`relative w-full overflow-hidden rounded-xl border px-3 py-2 text-left text-sm transition ${
+                  mine
+                    ? "border-indigo-400 bg-indigo-500/20 text-white"
+                    : "border-white/10 bg-black/25 hover:border-indigo-400/50 text-zinc-200"
+                }`}
+              >
+                {total > 0 && (
+                  <span
+                    className="absolute inset-y-0 left-0 bg-indigo-500/25"
+                    style={{ width: `${pct}%` }}
+                  />
+                )}
+                <span className="relative flex items-center justify-between gap-2">
+                  <span className="truncate">
+                    {opt} {mine ? "✓" : ""}
+                  </span>
+                  <span className="text-xs text-zinc-400 shrink-0">
+                    {count} · {pct}%
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="text-[11px] text-zinc-500 mt-2">
+          {total} {total === 1 ? "голос" : total >= 2 && total <= 4 ? "голоса" : "голосов"} · нажми на вариант, чтобы проголосовать
+        </div>
+      </div>
+    );
+  };
 
   // Настоящие друзья = только принятые заявки (а НЕ все зарегистрированные)
   const myUserId = session.user.id;
@@ -1681,9 +3334,10 @@ export function CordlyApp() {
           onClick={() => {
             setMode("dm");
             setActiveDmUserId(null);
+            setViewSaved(false);
             setViewVoiceStage(false);
           }}
-          className={`w-11 h-11 rounded-2xl flex items-center justify-center text-lg transition-all ${
+          className={`relative w-11 h-11 rounded-2xl flex items-center justify-center text-lg transition-all ${
             mode === "dm"
               ? "bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-lg shadow-indigo-500/30"
               : dark
@@ -1692,6 +3346,11 @@ export function CordlyApp() {
           }`}
         >
           💬
+          {totalDmUnread > 0 && (
+            <span className="absolute -bottom-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center border-2 border-[#0d0e12]">
+              {totalDmUnread > 9 ? "9+" : totalDmUnread}
+            </span>
+          )}
         </button>
 
         <div className={`w-7 h-px ${dark ? "bg-white/10" : "bg-zinc-300"}`} />
@@ -1704,7 +3363,7 @@ export function CordlyApp() {
               setMode("server");
               setActiveServerId(s.id);
             }}
-            className={`w-11 h-11 font-bold text-xs transition-all flex items-center justify-center ${
+            className={`relative w-11 h-11 font-bold text-xs transition-all flex items-center justify-center ${
               mode === "server" && s.id === activeServerId
                 ? "rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-lg shadow-indigo-500/30"
                 : dark
@@ -1713,6 +3372,11 @@ export function CordlyApp() {
             }`}
           >
             {s.short || s.name.slice(0, 2).toUpperCase()}
+            {unreadForServer(s.id) > 0 && (
+              <span className="absolute -bottom-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center border-2 border-[#0d0e12]">
+                {unreadForServer(s.id) > 9 ? "9+" : unreadForServer(s.id)}
+              </span>
+            )}
           </button>
         ))}
 
@@ -1763,13 +3427,39 @@ export function CordlyApp() {
               >
                 👥
               </button>
-              <button
-                title="Создать канал"
-                onClick={() => setShowChannelModal(true)}
-                className="text-zinc-400 hover:text-white text-lg px-1 leading-none"
-              >
-                +
-              </button>
+              {(activeServer.owner_id === session.user.id ||
+                hasPerm("manage_roles") ||
+                hasPerm("manage_server")) && (
+                <button
+                  title="Управление сервером: роли, баннер, правила, эмодзи"
+                  onClick={() => {
+                    setSrvBannerUrl(activeServer.banner_url ?? "");
+                    setSrvWelcome(activeServer.welcome_text ?? "");
+                    setSrvRules(activeServer.rules_text ?? "");
+                    setSrvInviteMax(
+                      activeServer.invite_max_uses != null
+                        ? String(activeServer.invite_max_uses)
+                        : ""
+                    );
+                    setSrvInviteDays("");
+                    setShowServerManage(true);
+                  }}
+                  className="text-zinc-400 hover:text-white text-sm px-1"
+                >
+                  🎭
+                </button>
+              )}
+              {(amServerOwner ||
+                hasPerm("manage_channels") ||
+                hasPerm("administrator")) && (
+                <button
+                  title="Создать канал"
+                  onClick={() => setShowChannelModal(true)}
+                  className="text-zinc-400 hover:text-white text-lg px-1 leading-none"
+                >
+                  +
+                </button>
+              )}
               {activeServer.owner_id === session.user.id && (
                 <button
                   title="Удалить сервер"
@@ -1786,6 +3476,36 @@ export function CordlyApp() {
         <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-4">
           {mode === "dm" ? (
             <div className="space-y-1">
+              <button
+                onClick={() => {
+                  setViewSaved(true);
+                  setActiveDmUserId(null);
+                  setMobileMenu(false);
+                }}
+                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-sm text-left transition ${
+                  viewSaved
+                    ? "bg-indigo-500/20 text-white"
+                    : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+                }`}
+              >
+                <span className="w-7 h-7 rounded-full bg-amber-500/20 flex items-center justify-center text-sm shrink-0">
+                  🔖
+                </span>
+                <span className="truncate flex-1">Сохранённое</span>
+                <span className="text-[10px] text-zinc-500">
+                  {savedItems.length > 0 ? savedItems.length : ""}
+                </span>
+              </button>
+              <button
+                onClick={() => setShowGroupCall(true)}
+                className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-sm text-left transition text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+              >
+                <span className="w-7 h-7 rounded-full bg-emerald-500/20 flex items-center justify-center text-sm shrink-0">
+                  📞
+                </span>
+                <span className="truncate">Групповой звонок</span>
+              </button>
+              <div className="h-px bg-white/[0.06] my-1.5" />
               {profiles.filter(
                 (p) => p.id !== session.user.id && friendIds.has(p.id)
               ).length === 0 && (
@@ -1794,12 +3514,18 @@ export function CordlyApp() {
                 </div>
               )}
               {profiles
-                .filter((p) => p.id !== session.user.id && friendIds.has(p.id))
+                .filter(
+                  (p) =>
+                    p.id !== session.user.id &&
+                    friendIds.has(p.id) &&
+                    !blockedIds.includes(p.id)
+                )
                 .map((p) => (
                   <button
                     key={p.id}
                     onClick={() => {
                       setActiveDmUserId(p.id);
+                      setViewSaved(false);
                       setMobileMenu(false);
                     }}
                     className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-sm text-left transition ${
@@ -1809,7 +3535,12 @@ export function CordlyApp() {
                     }`}
                   >
                     <div
-                      className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 relative overflow-hidden"
+                      title="Профиль"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openPopout(p.id);
+                      }}
+                      className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 relative overflow-hidden cursor-pointer hover:ring-2 hover:ring-indigo-400"
                       style={{ background: p.avatar_color }}
                     >
                       {p.avatar_url ? (
@@ -1823,44 +3554,91 @@ export function CordlyApp() {
                         }`}
                       />
                     </div>
-                    <span className="truncate">{p.display_name}</span>
+                    <span className="truncate flex-1 min-w-0">
+                      <span className="block truncate">{p.display_name}</span>
+                      {p.custom_status && (
+                        <span className="block text-[10px] text-zinc-500 truncate">
+                          {p.custom_status}
+                        </span>
+                      )}
+                    </span>
+                    {(unreadDms[p.id] ?? 0) > 0 && (
+                      <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center shrink-0">
+                        {unreadDms[p.id] > 9 ? "9+" : unreadDms[p.id]}
+                      </span>
+                    )}
                   </button>
                 ))}
             </div>
           ) : (
             <>
-              {textChannels.length > 0 && (
-                <div>
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 px-2 mb-1.5">
-                    Текстовые
+              {activeServer?.banner_url && (
+                <div className="relative h-24 rounded-xl overflow-hidden mb-3 shrink-0">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={activeServer.banner_url}
+                    alt=""
+                    className="w-full h-full object-cover"
+                  />
+                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 to-transparent px-2.5 pb-2 pt-6 text-xs font-bold text-white truncate">
+                    {activeServer.name}
                   </div>
-                  {textChannels.map((c) => (
-                    <button
-                      key={c.id}
-                      onClick={() => {
-                        setActiveChannelId(c.id);
-                        setViewVoiceStage(false);
-                        setMobileMenu(false);
-                      }}
-                      className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-sm text-left mb-0.5 transition ${
-                        c.id === activeChannelId
-                          ? "bg-white/10 text-white font-medium"
-                          : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
-                      }`}
-                    >
-                      <span className="opacity-60">#</span>
-                      <span className="truncate">{c.name}</span>
-                    </button>
-                  ))}
                 </div>
               )}
-
-              {voiceChannels.length > 0 && (
-                <div>
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 px-2 mb-1.5">
-                    Голосовые
+              {activeServer?.welcome_text && (
+                <div className="mb-3 rounded-xl bg-indigo-500/10 border border-indigo-400/20 px-3 py-2 text-[11px] leading-relaxed text-indigo-100 whitespace-pre-wrap">
+                  👋 {activeServer.welcome_text}
+                </div>
+              )}
+              {textChannels.length > 0 &&
+                groupByCategory(textChannels).map((g) => (
+                  <div key={`tg-${g.category || "default"}`} className="mb-2">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 px-2 mb-1.5">
+                      {g.category || "Текстовые каналы"}
+                    </div>
+                    {g.items.map((c) => (
+                      <button
+                        key={c.id}
+                        onClick={() => {
+                          setActiveChannelId(c.id);
+                          setViewVoiceStage(false);
+                          setMobileMenu(false);
+                        }}
+                        className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-sm text-left mb-0.5 transition ${
+                          c.id === activeChannelId
+                            ? "bg-white/10 text-white font-medium"
+                            : "text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+                        }`}
+                      >
+                        <span className="opacity-60">#</span>
+                        <span className="truncate flex-1">{c.name}</span>
+                        {(c.slowmode ?? 0) > 0 && (
+                          <span
+                            className="text-[10px] text-zinc-500 shrink-0"
+                            title={`Slowmode: ${c.slowmode} сек.`}
+                          >
+                            ⏱{c.slowmode}
+                          </span>
+                        )}
+                        {(unreadChannels[c.id] ?? 0) > 0 && (
+                          <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center shrink-0">
+                            {unreadChannels[c.id] > 9
+                              ? "9+"
+                              : unreadChannels[c.id]}
+                          </span>
+                        )}
+                      </button>
+                    ))}
                   </div>
-                  {voiceChannels.map((c) => {
+                ))}
+
+              {voiceChannels.length > 0 &&
+                groupByCategory(voiceChannels).map((g) => (
+                  <div key={`vg-${g.category || "default"}`} className="mb-2">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 px-2 mb-1.5">
+                      {g.category || "Голосовые каналы"}
+                    </div>
+                    {g.items.map((c) => {
                     const isJoined = activeVoiceChannel?.id === c.id;
                     return (
                       <div key={c.id} className="mb-1">
@@ -1930,9 +3708,9 @@ export function CordlyApp() {
                         )}
                       </div>
                     );
-                  })}
-                </div>
-              )}
+                    })}
+                  </div>
+                ))}
             </>
           )}
         </div>
@@ -1984,7 +3762,13 @@ export function CordlyApp() {
                 (me?.display_name ?? "U")[0].toUpperCase()
               )}
               <span
-                className={`w-2.5 h-2.5 rounded-full absolute -right-0.5 -bottom-0.5 border-2 border-[#0d0e12] ${
+                title="Сменить статус"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setQuickCustomStatus(me?.custom_status ?? "");
+                  setShowStatusMenu((v) => !v);
+                }}
+                className={`w-2.5 h-2.5 rounded-full absolute -right-0.5 -bottom-0.5 border-2 border-[#0d0e12] cursor-pointer hover:scale-125 transition ${
                   STATUS_DOT[me?.status ?? "online"]
                 }`}
               />
@@ -2040,6 +3824,34 @@ export function CordlyApp() {
               {voiceDeafened ? "🔕" : "🎧"}
             </button>
             <button
+              onClick={async () => {
+                if (typeof Notification === "undefined") return;
+                const perm = await Notification.requestPermission();
+                setNotifPerm(perm);
+                if ("serviceWorker" in navigator) {
+                  navigator.serviceWorker.register("/sw.js").catch(() => {});
+                }
+                if (perm === "granted") {
+                  notify("Уведомления включены 🔔 Звонки и сообщения прилетят, даже если вкладка в фоне", "ok");
+                  notifyBrowser("Cordly", "Уведомления работают");
+                } else if (perm === "denied") {
+                  notify("Браузер запретил уведомления — разреши их в настройках сайта (замок в адресной строке)");
+                }
+              }}
+              title={
+                notifPerm === "granted"
+                  ? "Уведомления включены"
+                  : "Включить уведомления о звонках и сообщениях"
+              }
+              className={`text-sm p-1.5 rounded-lg transition active:scale-90 ${
+                notifPerm === "granted"
+                  ? "text-amber-300 hover:bg-white/[0.06]"
+                  : "hover:bg-white/[0.06] text-zinc-300"
+              }`}
+            >
+              {notifPerm === "granted" ? "🔔" : "🔕"}
+            </button>
+            <button
               onClick={openProfile}
               title="Настройки"
               className="text-sm p-1.5 rounded-lg hover:bg-white/[0.06] text-zinc-300 transition active:scale-90"
@@ -2060,9 +3872,21 @@ export function CordlyApp() {
             ☰
           </button>
           <span className="text-zinc-500">{mode === "dm" ? "💬" : "#"}</span>
-          <span className="font-bold text-sm truncate">
+          <span
+            onClick={() => {
+              if (mode === "dm" && activeDmUserId) openPopout(activeDmUserId);
+            }}
+            title={mode === "dm" && activeDmUserId ? "Открыть профиль" : undefined}
+            className={`font-bold text-sm truncate ${
+              mode === "dm" && activeDmUserId
+                ? "cursor-pointer hover:text-indigo-300"
+                : ""
+            }`}
+          >
             {mode === "dm"
-              ? activeDmUser?.display_name ?? "Выберите собеседника"
+              ? viewSaved
+                ? "Сохранённые сообщения"
+                : activeDmUser?.display_name ?? "Выберите собеседника"
               : activeChannel?.name ?? "Создайте сервер"}
           </span>
           <div className="flex-1" />
@@ -2072,7 +3896,7 @@ export function CordlyApp() {
                 onClick={() => void startDmCall(false)}
                 title="Аудиовызов"
                 className={`px-2 py-1 rounded-lg text-sm transition active:scale-90 ${
-                  dmCallUserId === activeDmUserId
+                  !!dmCallRoom && (dmCallUserId === activeDmUserId || dmCallRoom.startsWith("grp-"))
                     ? "bg-emerald-500/25 text-emerald-300"
                     : "hover:bg-white/[0.06] text-zinc-300"
                 }`}
@@ -2083,7 +3907,7 @@ export function CordlyApp() {
                 onClick={() => void startDmCall(true)}
                 title="Видеовызов"
                 className={`px-2 py-1 rounded-lg text-sm transition active:scale-90 ${
-                  dmCallUserId === activeDmUserId
+                  !!dmCallRoom && (dmCallUserId === activeDmUserId || dmCallRoom.startsWith("grp-"))
                     ? "bg-emerald-500/25 text-emerald-300"
                     : "hover:bg-white/[0.06] text-zinc-300"
                 }`}
@@ -2109,6 +3933,53 @@ export function CordlyApp() {
             👥
           </button>
         </header>
+
+        {/* DM / групповой звонок: тот же VoiceConnection живёт здесь и при сворачивании в мини-плеер */}
+        {dmCallRoom && me && (
+          <div
+            className={
+              dmCallMinimized
+                ? "fixed bottom-4 right-4 z-[85] w-[340px] max-w-[92vw] h-[240px] flex flex-col overflow-hidden rounded-2xl border border-white/15 shadow-2xl shadow-black/60"
+                : "h-[340px] md:h-[370px] shrink-0 flex flex-col overflow-hidden border-b border-white/[0.06]"
+            }
+          >
+            <VoiceConnection
+              roomName={dmCallRoom}
+              displayName={me.display_name}
+              userId={me.id}
+              onLeave={() => void endDmCall()}
+            >
+              <VoiceStage
+                channelTitle={dmCallTitle || "Личный звонок"}
+                roomName={dmCallRoom}
+                dmCall
+                mini={dmCallMinimized}
+                onToggleMinimize={() => setDmCallMinimized((v) => !v)}
+                onFirstRemoteConnected={handleFirstRemoteConnected}
+                autoCamera={dmCallWithVideo}
+                deafened={voiceDeafened}
+                setDeafened={setVoiceDeafened}
+                micMuted={voiceMuted}
+                setMicMuted={setVoiceMuted}
+                avatarMap={Object.fromEntries(
+                  profiles.map((p) => [p.id, p.avatar_url])
+                )}
+                onOpenDm={(uid) => {
+                  setMode("dm");
+                  setViewSaved(false);
+                  setActiveDmUserId(uid);
+                  setDmCallMinimized(false);
+                }}
+                onRemoveFriend={(uid) => {
+                  const rel = friendshipWith(uid);
+                  if (rel) void removeFriendship(rel.id);
+                }}
+                isFriend={(uid) => friendIds.has(uid)}
+                onLeave={() => void endDmCall()}
+              />
+            </VoiceConnection>
+          </div>
+        )}
 
         <div className="flex-1 flex min-h-0">
           {activeVoiceChannel && me && (
@@ -2160,44 +4031,94 @@ export function CordlyApp() {
             </div>
           )}
 
-          <section className={`${viewVoiceStage && activeVoiceChannel ? "hidden" : "flex"} flex-1 flex-col min-w-0 min-h-0`}>
-            {mode === "dm" && dmCallUserId && me && (
-              <div className="h-[340px] md:h-[370px] shrink-0 flex flex-col overflow-hidden border-b border-white/[0.06]">
-                <VoiceConnection
-                  roomName={dmRoomName(session.user.id, dmCallUserId)}
-                  displayName={me.display_name}
-                  userId={me.id}
-                  onLeave={() => void endDmCall()}
-                >
-                  <VoiceStage
-                    channelTitle={
-                      getProfile(dmCallUserId)?.display_name ?? "Личный звонок"
-                    }
-                    roomName={dmRoomName(session.user.id, dmCallUserId)}
-                    dmCall
-                    autoCamera={dmCallWithVideo}
-                    deafened={voiceDeafened}
-                    setDeafened={setVoiceDeafened}
-                    micMuted={voiceMuted}
-                    setMicMuted={setVoiceMuted}
-                    avatarMap={Object.fromEntries(
-                      profiles.map((p) => [p.id, p.avatar_url])
-                    )}
-                    onOpenDm={(uid) => {
-                      setMode("dm");
-                      setActiveDmUserId(uid);
-                    }}
-                    onRemoveFriend={(uid) => {
-                      const rel = friendshipWith(uid);
-                      if (rel) void removeFriendship(rel.id);
-                    }}
-                    isFriend={(uid) => friendIds.has(uid)}
-                    onLeave={() => void endDmCall()}
-                  />
-                </VoiceConnection>
+          <section
+            className={`${viewVoiceStage && activeVoiceChannel ? "hidden" : "flex"} flex-1 flex-col min-w-0 min-h-0 relative`}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOver(true);
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget === e.target) setDragOver(false);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragOver(false);
+              const file = e.dataTransfer.files?.[0];
+              if (file && (file.type.startsWith("image/") || file.type.startsWith("video/"))) {
+                void sendImageFile(file);
+              }
+            }}
+          >
+            {mode === "dm" && viewSaved ? (
+              <div className="flex-1 flex flex-col min-h-0 overflow-y-auto p-5">
+                <h3 className="font-bold text-base mb-1">🔖 Сохранённое</h3>
+                <p className="text-xs text-zinc-500 mb-4">
+                  Твоя личная коллекция. Клик по записи перенесёт к исходному сообщению.
+                </p>
+                {savedItems.length === 0 ? (
+                  <div className="text-sm text-zinc-500 py-8 text-center leading-relaxed">
+                    Пока пусто. Наведи курсор на сообщение и нажми 🔖 — оно
+                    появится здесь.
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-w-2xl">
+                    {savedItems.map((item) => (
+                      <div
+                        key={item.id}
+                        className="group flex items-start gap-3 px-3.5 py-2.5 rounded-xl bg-white/[0.03] border border-white/[0.06]"
+                      >
+                        <button
+                          onClick={() => {
+                            setViewSaved(false);
+                            if (item.channel_id) {
+                              const meta = allChannelMeta.find(
+                                (c) => c.id === item.channel_id
+                              );
+                              if (meta) {
+                                setMode("server");
+                                setActiveServerId(meta.server_id);
+                                setActiveChannelId(item.channel_id);
+                                setViewVoiceStage(false);
+                              }
+                            } else if (item.dm_user_id) {
+                              setMode("dm");
+                              setActiveDmUserId(item.dm_user_id);
+                            }
+                          }}
+                          className="flex-1 min-w-0 text-left"
+                        >
+                          <div className="text-xs font-semibold text-indigo-300 truncate">
+                            {item.author_name}
+                          </div>
+                          <div className="text-sm text-zinc-200 truncate">
+                            {item.content || "📷 изображение"}
+                          </div>
+                          <div className="text-[10px] text-zinc-500">
+                            {item.channel_id ? "# канал сервера" : "личное сообщение"} ·{" "}
+                            {formatTime(item.created_at)}
+                          </div>
+                        </button>
+                        <button
+                          title="Убрать из сохранённого"
+                          onClick={async () => {
+                            setSavedItems((prev) =>
+                              prev.filter((x) => x.id !== item.id)
+                            );
+                            await supabase
+                              .from("saved_items")
+                              .delete()
+                              .eq("id", item.id);
+                          }}
+                          className="text-zinc-500 hover:text-rose-400 shrink-0 px-1"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
-            )}
-            {mode === "dm" && !activeDmUserId ? (
+            ) : mode === "dm" && !activeDmUserId ? (
               <div className="flex-1 flex flex-col min-h-0">
                 <div className={`px-5 py-3 border-b ${borderCol} flex items-center gap-3 flex-wrap`}>
                   <span className="font-bold text-sm">👥 Друзья</span>
@@ -2292,7 +4213,13 @@ export function CordlyApp() {
                                         )}
                                       </div>
                                       <div className="min-w-0">
-                                        <div className="font-semibold text-sm truncate">{p.display_name}</div>
+                                        <div
+                                className="font-semibold text-sm truncate cursor-pointer hover:underline"
+                                title="Открыть профиль"
+                                onClick={() => openPopout(p.id)}
+                              >
+                                {p.display_name}
+                              </div>
                                         <div className="text-xs text-zinc-500 truncate">@{p.username}</div>
                                       </div>
                                     </div>
@@ -2455,7 +4382,7 @@ export function CordlyApp() {
                     {friendsTab === "online" ? "В сети" : "Все"} —{" "}
                     {
                       profiles.filter((p) => {
-                        if (p.id === session.user.id || !friendIds.has(p.id)) return false;
+                        if (p.id === session.user.id || !friendIds.has(p.id) || blockedIds.includes(p.id)) return false;
                         if (friendsTab === "online" && p.status === "invisible") return false;
                         return p.display_name.toLowerCase().includes(friendSearch.toLowerCase());
                       }).length
@@ -2465,7 +4392,7 @@ export function CordlyApp() {
                   <div className="divide-y divide-white/[0.06]">
                     {profiles
                       .filter((p) => {
-                        if (p.id === session.user.id || !friendIds.has(p.id)) return false;
+                        if (p.id === session.user.id || !friendIds.has(p.id) || blockedIds.includes(p.id)) return false;
                         if (friendsTab === "online" && p.status === "invisible") return false;
                         return p.display_name.toLowerCase().includes(friendSearch.toLowerCase());
                       })
@@ -2476,7 +4403,9 @@ export function CordlyApp() {
                         >
                           <div className="flex items-center gap-3 min-w-0">
                             <div
-                              className="w-9 h-9 rounded-full flex items-center justify-center text-sm font-bold text-white shrink-0 relative overflow-hidden"
+                              title="Открыть профиль"
+                              onClick={() => openPopout(p.id)}
+                              className="w-9 h-9 rounded-full flex items-center justify-center text-sm font-bold text-white shrink-0 relative overflow-hidden cursor-pointer hover:ring-2 hover:ring-indigo-400 transition"
                               style={{ background: p.avatar_color }}
                             >
                               {p.avatar_url ? (
@@ -2499,7 +4428,10 @@ export function CordlyApp() {
                           </div>
                           <div className="flex gap-1.5 shrink-0">
                             <button
-                              onClick={() => setActiveDmUserId(p.id)}
+                              onClick={() => {
+                                setViewSaved(false);
+                                setActiveDmUserId(p.id);
+                              }}
                               title="Написать сообщение"
                               className="w-9 h-9 rounded-full bg-white/[0.06] hover:bg-indigo-500 text-zinc-300 hover:text-white flex items-center justify-center transition"
                             >
@@ -2523,6 +4455,7 @@ export function CordlyApp() {
                     (p) =>
                       p.id !== session.user.id &&
                       friendIds.has(p.id) &&
+                      !blockedIds.includes(p.id) &&
                       !(friendsTab === "online" && p.status === "invisible")
                   ).length === 0 && (
                     <div className="text-sm text-zinc-500 py-8 text-center leading-relaxed">
@@ -2618,7 +4551,9 @@ export function CordlyApp() {
                     Сообщений пока нет — напишите первым или позвоните 📞
                   </div>
                 ) : (
-                  dms.map((m) => {
+                  dms
+                    .filter((m) => !blockedIds.includes(m.sender_id))
+                    .map((m) => {
                     const author = getProfile(m.sender_id);
                     const reactEntries = Object.entries(m.reactions ?? {}).filter(
                       ([, arr]) => arr.length > 0
@@ -2626,7 +4561,9 @@ export function CordlyApp() {
                     return (
                       <div key={m.id} className="group flex gap-3 px-2.5 py-1.5 rounded-xl hover:bg-white/[0.04] relative">
                         <div
-                          className="w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm text-white shrink-0 mt-0.5 overflow-hidden"
+                          title="Открыть профиль"
+                          onClick={() => openPopout(m.sender_id)}
+                          className="w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm text-white shrink-0 mt-0.5 overflow-hidden cursor-pointer hover:ring-2 hover:ring-indigo-400 transition"
                           style={{ background: author?.avatar_color ?? "#6366f1" }}
                         >
                           {author?.avatar_url ? (
@@ -2641,18 +4578,32 @@ export function CordlyApp() {
                               {author?.display_name ?? "Пользователь"}
                             </span>
                             <span className="text-[11px] text-zinc-500">{formatTime(m.created_at)}</span>
+                            {m.pinned && (
+                              <span className="text-[10px] text-amber-300" title="Закреплённое сообщение">📌</span>
+                            )}
                           </div>
-                          {m.content && (
+                          {m.content && !m.poll && (
                             <div
                               className="text-sm break-words whitespace-pre-wrap"
-                              dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
+                              dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content, myDisplayName) }}
                             />
                           )}
-                          {m.image_url && (
-                            <a href={m.image_url} target="_blank" rel="noreferrer">
-                              <img src={m.image_url} alt="" className="mt-2 max-w-xs max-h-64 rounded-xl border border-white/10" />
-                            </a>
+                          {m.poll && renderPollCard("dm", m)}
+                          {m.content && extractFirstUrl(m.content) && (
+                            <LinkPreview url={extractFirstUrl(m.content) as string} />
                           )}
+                          {m.image_url &&
+                            (/\.(mp4|webm|mov)(\?.*)?$/i.test(m.image_url) ? (
+                              <video
+                                src={m.image_url}
+                                controls
+                                className="mt-2 max-w-xs max-h-64 rounded-xl border border-white/10 bg-black"
+                              />
+                            ) : (
+                              <a href={m.image_url} target="_blank" rel="noreferrer">
+                                <img src={m.image_url} alt="" className="mt-2 max-w-xs max-h-64 rounded-xl border border-white/10" />
+                              </a>
+                            ))}
                           {reactEntries.length > 0 && (
                             <div className="flex flex-wrap gap-1 mt-1.5">
                               {reactEntries.map(([em, arr]) => (
@@ -2681,6 +4632,29 @@ export function CordlyApp() {
                               {em}
                             </button>
                           ))}
+                          <button
+                            title={m.pinned ? "Открепить" : "Закрепить сообщение"}
+                            onClick={() => void togglePin("dm", m.id, !!m.pinned)}
+                            className={`px-1 ${m.pinned ? "text-amber-300" : "hover:text-white text-zinc-400"}`}
+                          >
+                            📌
+                          </button>
+                          <button
+                            title={isSaved(m.id) ? "Убрать из сохранённого" : "Сохранить"}
+                            onClick={() =>
+                              void toggleSaveItem("dm", m.id, {
+                                content: m.content || "📷 изображение",
+                                author_name: author?.display_name ?? "Пользователь",
+                                dm_user_id:
+                                  m.sender_id === session.user.id
+                                    ? m.receiver_id
+                                    : m.sender_id,
+                              })
+                            }
+                            className={`px-1 ${isSaved(m.id) ? "text-amber-300" : "hover:text-white text-zinc-400"}`}
+                          >
+                            🔖
+                          </button>
                         </div>
                       </div>
                     );
@@ -2703,7 +4677,9 @@ export function CordlyApp() {
                       className="group flex gap-3 px-2.5 py-1.5 rounded-xl hover:bg-white/[0.04] relative transition"
                     >
                       <div
-                        className="w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm text-white shrink-0 mt-0.5 overflow-hidden"
+                        title="Открыть профиль"
+                        onClick={() => openPopout(m.author_id)}
+                        className="w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm text-white shrink-0 mt-0.5 overflow-hidden cursor-pointer hover:ring-2 hover:ring-indigo-400 transition"
                         style={{ background: author?.avatar_color ?? "#6366f1" }}
                       >
                         {author?.avatar_url ? (
@@ -2714,27 +4690,63 @@ export function CordlyApp() {
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-baseline gap-2">
-                          <span className="font-semibold text-sm" style={{ color: author?.avatar_color }}>
-                            {author?.display_name ?? "Пользователь"}
+                          <span
+                            className="font-semibold text-sm cursor-pointer hover:underline"
+                            title="Открыть профиль"
+                            onClick={() => openPopout(m.author_id)}
+                            style={{
+                              color:
+                                roleOfUser(m.author_id)?.color ||
+                                author?.avatar_color,
+                            }}
+                          >
+                            {memberNickname(m.author_id) ??
+                              author?.display_name ??
+                              "Пользователь"}
                           </span>
+                          {roleOfUser(m.author_id)?.name && (
+                            <span
+                              className="text-[10px] px-1.5 py-0.5 rounded-md font-semibold shrink-0"
+                              style={{
+                                color: roleOfUser(m.author_id)?.color || "#a1a1aa",
+                                background: `${roleOfUser(m.author_id)?.color || "#71717a"}26`,
+                              }}
+                            >
+                              {roleOfUser(m.author_id)?.name}
+                            </span>
+                          )}
                           <span className="text-[11px] text-zinc-500">{formatTime(m.created_at)}</span>
                           {m.edited && <span className="text-[10px] text-zinc-500">(ред.)</span>}
+                          {m.pinned && (
+                            <span className="text-[10px] text-amber-300" title="Закреплённое сообщение">📌</span>
+                          )}
                         </div>
-                        {m.content && (
+                        {m.content && !m.poll && (
                           <div
                             className="text-sm break-words whitespace-pre-wrap leading-relaxed"
-                            dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
+                            dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content, myDisplayName, serverEmojiMap) }}
                           />
                         )}
-                        {m.image_url && (
-                          <a href={m.image_url} target="_blank" rel="noreferrer">
-                            <img
-                              src={m.image_url}
-                              alt=""
-                              className="mt-2 max-w-xs max-h-64 rounded-xl border border-white/10"
-                            />
-                          </a>
+                        {m.poll && renderPollCard("message", m)}
+                        {m.content && extractFirstUrl(m.content) && (
+                          <LinkPreview url={extractFirstUrl(m.content) as string} />
                         )}
+                        {m.image_url &&
+                          (/\.(mp4|webm|mov)(\?.*)?$/i.test(m.image_url) ? (
+                            <video
+                              src={m.image_url}
+                              controls
+                              className="mt-2 max-w-xs max-h-64 rounded-xl border border-white/10 bg-black"
+                            />
+                          ) : (
+                            <a href={m.image_url} target="_blank" rel="noreferrer">
+                              <img
+                                src={m.image_url}
+                                alt=""
+                                className="mt-2 max-w-xs max-h-64 rounded-xl border border-white/10"
+                              />
+                            </a>
+                          ))}
                         {reactEntries.length > 0 && (
                           <div className="flex flex-wrap gap-1 mt-1.5">
                             {reactEntries.map(([em, arr]) => (
@@ -2772,6 +4784,53 @@ export function CordlyApp() {
                         >
                           ↩
                         </button>
+                        <button
+                          title="Тред ответов"
+                          onClick={() => void openThread(m.id)}
+                          className="hover:text-white text-zinc-400 px-1"
+                        >
+                          💬
+                          {messages.filter((x) => x.thread_root_id === m.id)
+                            .length > 0 &&
+                            ` ${messages.filter((x) => x.thread_root_id === m.id).length}`}
+                        </button>
+                        {(isMine ||
+                          amServerOwner ||
+                          hasPerm("pin_messages") ||
+                          hasPerm("administrator")) && (
+                          <button
+                            title={m.pinned ? "Открепить" : "Закрепить сообщение"}
+                            onClick={() => void togglePin("message", m.id, !!m.pinned)}
+                            className={`px-1 ${m.pinned ? "text-amber-300" : "hover:text-white text-zinc-400"}`}
+                          >
+                            📌
+                          </button>
+                        )}
+                        <button
+                          title={isSaved(m.id) ? "Убрать из сохранённого" : "Сохранить"}
+                          onClick={() =>
+                            void toggleSaveItem("message", m.id, {
+                              content: m.content || "📷 изображение",
+                              author_name: author?.display_name ?? "Пользователь",
+                              channel_id: m.channel_id,
+                            })
+                          }
+                          className={`px-1 ${isSaved(m.id) ? "text-amber-300" : "hover:text-white text-zinc-400"}`}
+                        >
+                          🔖
+                        </button>
+                        {!isMine &&
+                          (amServerOwner ||
+                            hasPerm("delete_messages") ||
+                            hasPerm("administrator")) && (
+                            <button
+                              title="Удалить (модерация)"
+                              onClick={() => handleDeleteMessage(m.id)}
+                              className="hover:text-rose-400 text-zinc-400 px-1"
+                            >
+                              🗑
+                            </button>
+                          )}
                         {isMine && (
                           <>
                             <button
@@ -2818,16 +4877,133 @@ export function CordlyApp() {
               </div>
             )}
 
+            {typingNames.length > 0 && (
+              <div className="px-5 pt-1.5 text-xs text-zinc-400">
+                <span className="font-semibold text-zinc-200">
+                  {typingNames.join(", ")}
+                </span>{" "}
+                печатает
+                <span className="animate-pulse">…</span>
+              </div>
+            )}
+
+            {pinnedCurrent.length > 0 && (
+              <div className={`mx-4 mt-2 rounded-xl border ${borderCol} ${bgSide} overflow-hidden shrink-0`}>
+                <button
+                  onClick={() => setShowPinned((v) => !v)}
+                  className="w-full flex items-center gap-2 px-3 py-1.5 text-xs font-semibold text-zinc-300 hover:bg-white/[0.04] transition"
+                >
+                  📌 Закреплённые сообщения — {pinnedCurrent.length}
+                  <span className="ml-auto text-zinc-500">{showPinned ? "▲" : "▼"}</span>
+                </button>
+                {showPinned && (
+                  <div className="max-h-44 overflow-y-auto px-3 pb-2 space-y-1">
+                    {pinnedCurrent.map((pm) => {
+                      const pmAuthorId =
+                        mode === "dm"
+                          ? (pm as DirectMessage).sender_id
+                          : (pm as Message).author_id;
+                      const pmAuthor = getProfile(pmAuthorId);
+                      const canUnpin =
+                        mode === "dm" ||
+                        pmAuthorId === session.user.id ||
+                        amServerOwner ||
+                        hasPerm("pin_messages") ||
+                        hasPerm("administrator");
+                      return (
+                        <div
+                          key={pm.id}
+                          className="flex items-center gap-2 text-xs rounded-lg bg-black/25 px-2.5 py-1.5"
+                        >
+                          <span className="font-semibold shrink-0" style={{ color: pmAuthor?.avatar_color }}>
+                            {pmAuthor?.display_name ?? "Пользователь"}
+                          </span>
+                          <span className="truncate flex-1 text-zinc-300">
+                            {pm.poll ? `📊 ${pm.poll.question}` : pm.content || "📷 изображение"}
+                          </span>
+                          {canUnpin && (
+                            <button
+                              title="Открепить"
+                              onClick={() =>
+                                void togglePin(
+                                  mode === "dm" ? "dm" : "message",
+                                  pm.id,
+                                  true
+                                )
+                              }
+                              className="text-zinc-500 hover:text-rose-400 shrink-0"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {mode === "dm" && activeDmBlocked && (
+              <div className="mx-4 mt-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200 flex items-center gap-2 shrink-0">
+                <span className="flex-1">
+                  🚫 Ты заблокировал этого пользователя — сообщения и звонки скрыты.
+                </span>
+                <button
+                  onClick={() => activeDmUserId && void toggleBlockUser(activeDmUserId)}
+                  className="px-2.5 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/40 font-semibold shrink-0"
+                >
+                  Разблокировать
+                </button>
+              </div>
+            )}
+
+            {mode === "server" && isMeMuted && (
+              <div className="mx-4 mt-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-200 shrink-0">
+                🔇 Ты замьючен модератором до{" "}
+                {memberMutedFor(session.user.id)?.toLocaleTimeString("ru-RU", {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                })}
+                {" "}— писать в канал нельзя, а голосовой чат работает как обычно.
+              </div>
+            )}
+
             <form onSubmit={handleSendMessage} className="p-4 pt-2 relative">
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*"
+                accept="image/*,video/*"
                 className="hidden"
                 onChange={handleImagePick}
               />
               {showEmoji && (
-                <div className="absolute bottom-16 left-4 bg-[#1c1d24] border border-white/10 rounded-2xl p-2 grid grid-cols-6 gap-1 shadow-2xl z-20">
+                <div className="absolute bottom-16 left-4 bg-[#1c1d24] border border-white/10 rounded-2xl p-2 shadow-2xl z-20 w-72">
+                  {serverEmojis.length > 0 && (
+                    <div className="mb-2">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 px-1 pb-1">
+                        Эмодзи сервера
+                      </div>
+                      <div className="grid grid-cols-6 gap-1">
+                        {serverEmojis.map((em) => (
+                          <button
+                            type="button"
+                            key={em.id}
+                            title={`:${em.name}:`}
+                            onClick={() => {
+                              setMsgText((t) => t + `:${em.name}:`);
+                              setShowEmoji(false);
+                            }}
+                            className="w-9 h-9 rounded-lg hover:bg-white/10 flex items-center justify-center"
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img src={em.url} alt={`:${em.name}:`} className="w-6 h-6 rounded" />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  <div className="grid grid-cols-6 gap-1">
                   {EMOJIS.map((em) => (
                     <button
                       type="button"
@@ -2841,6 +5017,93 @@ export function CordlyApp() {
                       {em}
                     </button>
                   ))}
+                  </div>
+                </div>
+              )}
+              {showGif && (
+                <div className="absolute bottom-16 right-4 bg-[#1c1d24] border border-white/10 rounded-2xl p-2 shadow-2xl z-20 w-80">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 px-1 pb-1.5">
+                    GIF-анимации — клик отправит в чат
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {GIFS.map((g) => (
+                      <button
+                        type="button"
+                        key={g}
+                        onClick={() => {
+                          setShowGif(false);
+                          void sendImageUrl(g);
+                        }}
+                        className="rounded-xl overflow-hidden hover:ring-2 hover:ring-indigo-400 transition"
+                      >
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={g} alt="" className="w-full h-20 object-cover" />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {pollMode && (
+                <div className="mb-2 rounded-2xl border border-indigo-400/30 bg-indigo-500/[0.08] p-3 space-y-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold text-indigo-200">📊 Новый опрос</span>
+                    <button
+                      type="button"
+                      onClick={() => setPollMode(false)}
+                      className="ml-auto text-zinc-400 hover:text-white text-xs"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                  <input
+                    value={pollQuestion}
+                    onChange={(e) => setPollQuestion(e.target.value)}
+                    placeholder="Вопрос опроса…"
+                    className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+                  />
+                  {pollOptions.map((opt, i) => (
+                    <div key={i} className="flex items-center gap-2">
+                      <input
+                        value={opt}
+                        onChange={(e) =>
+                          setPollOptions((prev) =>
+                            prev.map((o, j) => (j === i ? e.target.value : o))
+                          )
+                        }
+                        placeholder={`Вариант ${i + 1}`}
+                        className="flex-1 px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+                      />
+                      {pollOptions.length > 2 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPollOptions((prev) => prev.filter((_, j) => j !== i))
+                          }
+                          className="text-zinc-500 hover:text-rose-400 px-1"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  <div className="flex gap-2">
+                    {pollOptions.length < 4 && (
+                      <button
+                        type="button"
+                        onClick={() => setPollOptions((prev) => [...prev, ""])}
+                        className="px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-xs font-semibold"
+                      >
+                        + Вариант
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void createPollMessage()}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold"
+                    >
+                      Создать опрос
+                    </button>
+                  </div>
                 </div>
               )}
               <div
@@ -2865,9 +5128,39 @@ export function CordlyApp() {
                 >
                   😊
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setShowGif((v) => !v)}
+                  className="text-[11px] font-black px-1.5 py-0.5 rounded-md bg-white/10 hover:bg-white/20 opacity-85 hover:opacity-100 transition"
+                  title="Отправить GIF"
+                >
+                  GIF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPollMode((v) => !v)}
+                  className="text-base opacity-75 hover:opacity-100"
+                  title="Создать опрос"
+                >
+                  📊
+                </button>
                 <input
                   value={msgText}
-                  onChange={(e) => setMsgText(e.target.value)}
+                  disabled={activeDmBlocked || (mode === "server" && isMeMuted)}
+                  onPaste={(e) => {
+                    const item = Array.from(e.clipboardData.items).find((i) =>
+                      i.type.startsWith("image/")
+                    );
+                    const file = item?.getAsFile();
+                    if (file) {
+                      e.preventDefault();
+                      void sendImageFile(file);
+                    }
+                  }}
+                  onChange={(e) => {
+                    setMsgText(e.target.value);
+                    if (e.target.value.trim()) broadcastTyping(true);
+                  }}
                   placeholder={
                     mode === "dm"
                       ? `Написать @${activeDmUser?.display_name ?? ""}`
@@ -2885,8 +5178,122 @@ export function CordlyApp() {
                   {editingMsgId ? "Сохранить" : "Отправить"}
                 </button>
               </div>
+              {mode === "server" &&
+                (activeChannel?.slowmode ?? 0) > 0 && (
+                  <div className="text-[11px] text-zinc-500 mt-1.5 px-1">
+                    ⏱ Slowmode: {activeChannel?.slowmode} сек. между сообщениями
+                  </div>
+                )}
             </form>
             </>
+            )}
+            {threadRootId && mode === "server" && (
+              <div className="absolute inset-y-0 right-0 z-30 w-80 max-w-[92vw] bg-[#15161c] border-l border-white/10 shadow-2xl flex flex-col">
+                <div className="h-12 shrink-0 px-4 flex items-center gap-2 border-b border-white/[0.06]">
+                  <span className="text-sm font-bold flex-1 truncate">🧵 Тред</span>
+                  <button
+                    onClick={() => {
+                      setThreadRootId(null);
+                      setThreadMessages([]);
+                    }}
+                    className="text-zinc-400 hover:text-white px-1"
+                    title="Закрыть тред"
+                  >
+                    ✕
+                  </button>
+                </div>
+                <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5">
+                  {threadMessages.length === 0 ? (
+                    <div className="text-xs text-zinc-500 text-center py-6">
+                      Загрузка треда…
+                    </div>
+                  ) : (
+                    threadMessages.map((tm, ti) => {
+                      const tmAuthor = tm.profiles ?? getProfile(tm.author_id);
+                      return (
+                        <div
+                          key={tm.id}
+                          className={`flex gap-2.5 rounded-xl px-2.5 py-2 ${
+                            ti === 0
+                              ? "bg-indigo-500/[0.10] border border-indigo-400/25"
+                              : "bg-white/[0.03]"
+                          }`}
+                        >
+                          <div
+                            className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 overflow-hidden"
+                            style={{ background: tmAuthor?.avatar_color ?? "#6366f1" }}
+                          >
+                            {tmAuthor?.avatar_url ? (
+                              <img src={tmAuthor.avatar_url} alt="" className="w-full h-full object-cover" />
+                            ) : (
+                              (tmAuthor?.display_name ?? "?")[0].toUpperCase()
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-baseline gap-2">
+                              <span className="font-semibold text-[13px]" style={{ color: tmAuthor?.avatar_color }}>
+                                {tmAuthor?.display_name ?? "Пользователь"}
+                              </span>
+                              {ti === 0 && (
+                                <span className="text-[10px] text-indigo-300 font-semibold">
+                                  автор треда
+                                </span>
+                              )}
+                              <span className="text-[10px] text-zinc-500">
+                                {formatTime(tm.created_at)}
+                              </span>
+                            </div>
+                            <div className="text-[13px] break-words whitespace-pre-wrap leading-relaxed">
+                              {tm.content || "📷 изображение"}
+                            </div>
+                            {tm.image_url && (
+                              <img
+                                src={tm.image_url}
+                                alt=""
+                                className="mt-1.5 max-w-full max-h-48 rounded-lg border border-white/10"
+                              />
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void sendThreadReply();
+                  }}
+                  className="shrink-0 p-3 border-t border-white/[0.06] flex gap-2"
+                >
+                  <input
+                    value={threadText}
+                    onChange={(e) => setThreadText(e.target.value)}
+                    placeholder="Ответить в треде…"
+                    className="flex-1 px-3 py-2 rounded-xl bg-white/[0.06] border border-white/[0.08] text-sm outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!threadText.trim()}
+                    className="px-3 rounded-xl bg-indigo-500 hover:bg-indigo-400 disabled:opacity-40 text-xs font-semibold"
+                  >
+                    ➤
+                  </button>
+                </form>
+              </div>
+            )}
+            {dragOver && (
+              <div className="absolute inset-0 z-40 bg-indigo-600/25 backdrop-blur-[2px] border-2 border-dashed border-indigo-300 rounded-xl flex items-center justify-center pointer-events-none">
+                <div className="bg-[#1c1d24] border border-white/15 rounded-2xl px-6 py-4 text-center shadow-2xl">
+                  <div className="text-3xl mb-1">📎</div>
+                  <div className="text-sm font-bold text-white">
+                    Отпустите, чтобы отправить
+                  </div>
+                  <div className="text-xs text-zinc-400">
+                    картинка или видео улетит в этот разговор
+                  </div>
+                </div>
+              </div>
             )}
           </section>
 
@@ -2900,11 +5307,23 @@ export function CordlyApp() {
               {mode === "dm" && activeDmUser ? (
                 <div>
                   <div
-                    className="h-24 shrink-0"
-                    style={{
-                      background: `linear-gradient(120deg, ${activeDmUser.avatar_color} 0%, #191a21 78%)`,
-                    }}
-                  />
+                    className="h-24 shrink-0 overflow-hidden"
+                    style={
+                      activeDmUser.banner_url
+                        ? undefined
+                        : {
+                            background: `linear-gradient(120deg, ${activeDmUser.avatar_color} 0%, #191a21 78%)`,
+                          }
+                    }
+                  >
+                    {activeDmUser.banner_url && (
+                      <img
+                        src={activeDmUser.banner_url}
+                        alt=""
+                        className="w-full h-full object-cover"
+                      />
+                    )}
+                  </div>
                   <div className="px-4 pb-4">
                     <div className="-mt-10 relative w-20 h-20">
                       <div
@@ -2932,6 +5351,24 @@ export function CordlyApp() {
                     {activeDmUser.custom_status && (
                       <div className="text-xs text-zinc-300 mt-1">
                         {activeDmUser.custom_status}
+                      </div>
+                    )}
+                    <div className="mt-2.5">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                        О себе
+                      </div>
+                      <div className="text-xs text-zinc-300 mt-1 leading-relaxed whitespace-pre-wrap">
+                        {activeDmUser.bio || "—"}
+                      </div>
+                    </div>
+                    {notesMap[activeDmUser.id] && (
+                      <div className="mt-2.5 rounded-lg bg-amber-500/10 border border-amber-400/20 px-2.5 py-2">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                          📝 Твоя заметка
+                        </div>
+                        <div className="text-xs text-amber-100 mt-0.5 whitespace-pre-wrap">
+                          {notesMap[activeDmUser.id]}
+                        </div>
                       </div>
                     )}
 
@@ -3033,18 +5470,29 @@ export function CordlyApp() {
                       ? serverMemberProfiles
                       : profiles.filter((p) => friendIds.has(p.id))
                     ).map((p) => (
-                      <button
+                      <div
                         key={p.id}
+                        className="w-full flex items-center gap-2.5 p-1.5 rounded-xl hover:bg-white/[0.05] text-left transition group/member"
+                      >
+                      <button
                         onClick={() => {
                           if (p.id !== session.user.id) {
                             setMode("dm");
+                            setViewSaved(false);
                             setActiveDmUserId(p.id);
+                          } else {
+                            openPopout(p.id);
                           }
                         }}
-                        className="w-full flex items-center gap-2.5 p-1.5 rounded-xl hover:bg-white/[0.05] text-left transition"
+                        className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
                       >
                         <div
-                          className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 relative overflow-hidden"
+                          title="Открыть профиль"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openPopout(p.id);
+                          }}
+                          className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 relative overflow-hidden cursor-pointer hover:ring-2 hover:ring-indigo-400"
                           style={{ background: p.avatar_color }}
                         >
                           {p.avatar_url ? (
@@ -3058,19 +5506,54 @@ export function CordlyApp() {
                             }`}
                           />
                         </div>
-                        <div className="min-w-0">
-                          <div className="text-sm truncate">
-                            {p.display_name}
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className="text-sm truncate font-medium"
+                            style={{
+                              color:
+                                (mode === "server" &&
+                                  roleOfUser(p.id)?.color) ||
+                                undefined,
+                            }}
+                          >
+                            {mode === "server"
+                              ? memberNickname(p.id) ?? p.display_name
+                              : p.display_name}
                             {mode === "server" &&
                               activeServer?.owner_id === p.id && (
                                 <span title="Владелец сервера"> 👑</span>
                               )}
+                            {mode === "server" && memberMutedFor(p.id) && (
+                              <span title="Замьючен"> 🔇</span>
+                            )}
                           </div>
-                          {p.custom_status && (
-                            <div className="text-[10px] text-zinc-500 truncate">{p.custom_status}</div>
-                          )}
+                          <div className="text-[10px] text-zinc-500 truncate">
+                            {mode === "server" && roleOfUser(p.id)?.name
+                              ? `${roleOfUser(p.id)?.name}${p.custom_status ? " · " + p.custom_status : ""}`
+                              : p.custom_status || STATUS_LABEL[p.status] || ""}
+                          </div>
                         </div>
                       </button>
+                      {mode === "server" &&
+                        p.id !== session.user.id &&
+                        (amServerOwner ||
+                          hasPerm("manage_roles") ||
+                          hasPerm("kick_members") ||
+                          hasPerm("ban_members") ||
+                          hasPerm("mute_members") ||
+                          hasPerm("administrator")) && (
+                          <button
+                            title="Управление участником: роль, мут, кик, бан"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setMemberManageUserId(p.id);
+                            }}
+                            className="shrink-0 px-1.5 py-0.5 rounded-md text-zinc-500 hover:text-white hover:bg-white/10 opacity-0 group-hover/member:opacity-100 focus:opacity-100 transition"
+                          >
+                            ⋯
+                          </button>
+                        )}
+                      </div>
                     ))}
                   </div>
                 </div>
@@ -3275,7 +5758,10 @@ export function CordlyApp() {
                     {caller?.display_name ?? "Пользователь"}
                   </div>
                   <div className="text-sm text-zinc-400 mt-1">
-                    Входящий звонок в личных сообщениях…
+                    {incomingCall.room_name.startsWith("grp-") ? "Групповой звонок" : "Входящий звонок"} 🔔
+                  </div>
+                  <div className="text-[11px] text-zinc-500 mt-1">
+                    Рингтон играет до ответа — у звонящего есть 90 секунд
                   </div>
                   <div className="flex justify-center gap-4 mt-6">
                     <button
@@ -3338,11 +5824,1037 @@ export function CordlyApp() {
               onChange={(e) => setNewChannelName(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && handleCreateChannel()}
               placeholder="Название канала"
-              className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none mb-4"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none mb-3"
             />
+            <input
+              value={newChannelCategory}
+              onChange={(e) => setNewChannelCategory(e.target.value)}
+              placeholder="Категория (необязательно, например: Общение)"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none mb-3"
+            />
+            {newChannelType === "text" && (
+              <select
+                value={newChannelSlowmode}
+                onChange={(e) => setNewChannelSlowmode(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none mb-4"
+                title="Slowmode — пауза между сообщениями"
+              >
+                <option value="0">⏱ Slowmode: выключен</option>
+                <option value="5">⏱ Slowmode: 5 секунд</option>
+                <option value="15">⏱ Slowmode: 15 секунд</option>
+                <option value="30">⏱ Slowmode: 30 секунд</option>
+                <option value="60">⏱ Slowmode: 60 секунд</option>
+              </select>
+            )}
             <div className="flex justify-end gap-2">
               <button onClick={() => setShowChannelModal(false)} className="px-3 py-1.5 text-sm text-zinc-400">Отмена</button>
               <button onClick={handleCreateChannel} className="px-4 py-1.5 text-sm rounded-xl bg-indigo-500 hover:bg-indigo-400 font-semibold">Создать</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* v6: Профиль пользователя (попап по клику на аватар) */}
+      {popoutProfile && (
+        <div
+          className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[95] px-4"
+          onClick={() => setPopoutUserId(null)}
+        >
+          <div
+            className="w-[420px] max-w-[94vw] max-h-[90vh] overflow-y-auto bg-[#1c1d24] text-white rounded-3xl border border-white/10 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="h-28 shrink-0 rounded-t-3xl overflow-hidden"
+              style={
+                popoutProfile.banner_url
+                  ? undefined
+                  : {
+                      background: `linear-gradient(120deg, ${popoutProfile.avatar_color} 0%, #191a21 85%)`,
+                    }
+              }
+            >
+              {popoutProfile.banner_url && (
+                <img src={popoutProfile.banner_url} alt="" className="w-full h-full object-cover" />
+              )}
+            </div>
+            <div className="px-4 pb-5">
+              <div className="-mt-12 relative w-[84px] h-[84px]">
+                <div
+                  className="w-[84px] h-[84px] rounded-full flex items-center justify-center text-3xl font-bold text-white overflow-hidden border-[6px] border-[#1c1d24]"
+                  style={{ background: popoutProfile.avatar_color }}
+                >
+                  {popoutProfile.avatar_url ? (
+                    <img src={popoutProfile.avatar_url} alt="" className="w-full h-full object-cover" />
+                  ) : (
+                    popoutProfile.display_name[0]?.toUpperCase()
+                  )}
+                </div>
+                <span
+                  className={`w-6 h-6 rounded-full absolute right-0 bottom-0 border-4 border-[#1c1d24] ${
+                    STATUS_DOT[popoutProfile.status] ?? "bg-emerald-400"
+                  }`}
+                  title={STATUS_LABEL[popoutProfile.status]}
+                />
+              </div>
+
+              <div className="mt-2 flex items-center gap-2 flex-wrap">
+                <span className="text-xl font-bold leading-tight">
+                  {popoutProfile.id === session.user.id
+                    ? popoutProfile.display_name
+                    : memberNickname(popoutProfile.id) ??
+                      popoutProfile.display_name}
+                </span>
+                <span
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded-full text-white ${
+                    popoutProfile.status === "online"
+                      ? "bg-emerald-500/80"
+                      : popoutProfile.status === "idle"
+                      ? "bg-amber-500/80"
+                      : popoutProfile.status === "dnd"
+                      ? "bg-rose-500/80"
+                      : "bg-zinc-600/80"
+                  }`}
+                >
+                  {STATUS_LABEL[popoutProfile.status]}
+                </span>
+              </div>
+              <div className="text-sm text-zinc-400">@{popoutProfile.username}</div>
+              {popoutProfile.custom_status && (
+                <div className="text-sm text-zinc-200 mt-1.5">
+                  {popoutProfile.custom_status}
+                </div>
+              )}
+
+              <div className="mt-4 rounded-2xl bg-black/30 border border-white/[0.06] p-3.5 space-y-3">
+                <div>
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                    О себе
+                  </div>
+                  <div className="text-sm text-zinc-200 mt-1 leading-relaxed whitespace-pre-wrap">
+                    {popoutProfile.bio || "—"}
+                  </div>
+                </div>
+                {popoutMutualServers.length > 0 && (
+                  <div>
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 mb-1.5">
+                      Общие серверы — {popoutMutualServers.length}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {popoutMutualServers.map((srv) => (
+                        <button
+                          key={srv.id}
+                          onClick={() => {
+                            setPopoutUserId(null);
+                            setMode("server");
+                            setActiveServerId(srv.id);
+                            setViewSaved(false);
+                            setViewVoiceStage(false);
+                          }}
+                          className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs font-semibold transition"
+                        >
+                          <span className="w-5 h-5 rounded-md bg-indigo-500/40 flex items-center justify-center text-[9px] font-bold">
+                            {srv.short || srv.name.slice(0, 2).toUpperCase()}
+                          </span>
+                          {srv.name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <div className="flex gap-6">
+                  <div>
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                      В Cordly с
+                    </div>
+                    <div className="text-xs text-zinc-200 mt-0.5">
+                      {formatDate(popoutProfile.created_at)}
+                    </div>
+                  </div>
+                  {friendshipWith(popoutProfile.id)?.status === "accepted" && (
+                    <div>
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                        В друзьях с
+                      </div>
+                      <div className="text-xs text-zinc-200 mt-0.5">
+                        {formatDate(friendshipWith(popoutProfile.id)?.created_at)}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {popoutProfile.id !== session.user.id ? (
+                <>
+                  {blockedIds.includes(popoutProfile.id) ? (
+                    <div className="mt-3 rounded-xl bg-rose-500/10 border border-rose-500/25 px-3 py-2.5 text-xs text-rose-200">
+                      🚫 Пользователь заблокирован — его сообщения, звонки и заявки скрыты.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-2 mt-3">
+                      <button
+                        onClick={() => {
+                          setPopoutUserId(null);
+                          setMode("dm");
+                          setViewSaved(false);
+                          setActiveDmUserId(popoutProfile.id);
+                        }}
+                        className="px-3 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold transition"
+                      >
+                        💬 Написать сообщение
+                      </button>
+                      <button
+                        onClick={() => {
+                          setPopoutUserId(null);
+                          void startDmCall(false, popoutProfile.id);
+                        }}
+                        className="px-3 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 text-xs font-semibold transition"
+                      >
+                        📞 Позвонить
+                      </button>
+                    </div>
+                  )}
+
+                  {(() => {
+                    const rel = friendshipWith(popoutProfile.id);
+                    if (rel?.status === "accepted") {
+                      return (
+                        <div className="flex gap-2 mt-2">
+                          <span className="flex-1 text-center px-3 py-2 rounded-xl bg-emerald-500/15 text-emerald-300 text-xs font-semibold">
+                            ✓ В друзьях
+                          </span>
+                          <button
+                            onClick={() => {
+                              setPopoutUserId(null);
+                              void removeFriendship(rel.id);
+                            }}
+                            className="px-3 py-2 rounded-xl bg-white/[0.06] hover:bg-rose-500/20 hover:text-rose-300 text-xs font-semibold transition"
+                          >
+                            Удалить из друзей
+                          </button>
+                        </div>
+                      );
+                    }
+                    if (rel && rel.requester_id === session.user.id) {
+                      return (
+                        <button
+                          onClick={() => void removeFriendship(rel.id)}
+                          className="w-full mt-2 px-3 py-2 rounded-xl bg-white/[0.06] hover:bg-rose-500/20 hover:text-rose-300 text-xs font-semibold transition"
+                        >
+                          Заявка отправлена — отменить?
+                        </button>
+                      );
+                    }
+                    if (rel) {
+                      return (
+                        <button
+                          onClick={() => void respondFriendRequest(rel.id, true)}
+                          className="w-full mt-2 px-3 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-xs font-semibold transition"
+                        >
+                          Принять заявку в друзья
+                        </button>
+                      );
+                    }
+                    return (
+                      <button
+                        onClick={() => void sendFriendRequest(popoutProfile.id)}
+                        className="w-full mt-2 px-3 py-2 rounded-xl bg-indigo-500/25 hover:bg-indigo-500/45 text-indigo-100 text-xs font-semibold transition"
+                      >
+                        👥 Добавить в друзья
+                      </button>
+                    );
+                  })()}
+
+                  {activeServer &&
+                    friendIds.has(popoutProfile.id) &&
+                    !serverMemberIds.has(popoutProfile.id) &&
+                    popoutProfile.id !== activeServer.owner_id && (
+                      <button
+                        onClick={() => {
+                          setPopoutUserId(null);
+                          void addFriendToServer(popoutProfile.id);
+                        }}
+                        className="w-full mt-2 px-3 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-semibold transition"
+                      >
+                        🏠 Добавить на сервер «{activeServer.name}»
+                      </button>
+                    )}
+
+                  <div className="mt-4">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 mb-1.5">
+                      📝 Заметка о пользователе (видна только тебе)
+                    </div>
+                    <textarea
+                      value={noteDraft}
+                      onChange={(e) => setNoteDraft(e.target.value)}
+                      rows={2}
+                      placeholder="Например: играет в Valorant, не любит голосовые после 23:00…"
+                      className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none resize-none"
+                    />
+                    <button
+                      onClick={() => void saveNoteFor(popoutProfile.id)}
+                      className="mt-1.5 px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-xs font-semibold transition"
+                    >
+                      Сохранить заметку
+                    </button>
+                  </div>
+
+                  <button
+                    onClick={() => void toggleBlockUser(popoutProfile.id)}
+                    className={`w-full mt-3 px-3 py-2 rounded-xl text-xs font-semibold transition ${
+                      blockedIds.includes(popoutProfile.id)
+                        ? "bg-white/[0.08] hover:bg-white/[0.15] text-zinc-200"
+                        : "bg-rose-500/15 hover:bg-rose-500/30 text-rose-300"
+                    }`}
+                  >
+                    {blockedIds.includes(popoutProfile.id)
+                      ? "Разблокировать пользователя"
+                      : "🚫 Заблокировать пользователя"}
+                  </button>
+                </>
+              ) : (
+                <div className="mt-3 space-y-2">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                    Твой статус
+                  </div>
+                  <div className="flex gap-1.5 flex-wrap">
+                    {(["online", "idle", "dnd", "invisible"] as UserStatus[]).map(
+                      (st) => (
+                        <button
+                          key={st}
+                          onClick={() => void setMyStatus(st)}
+                          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                            me?.status === st
+                              ? "bg-indigo-500/30 text-white ring-1 ring-indigo-400"
+                              : "bg-white/[0.06] hover:bg-white/[0.12] text-zinc-300"
+                          }`}
+                        >
+                          <span className={`w-2.5 h-2.5 rounded-full ${STATUS_DOT[st]}`} />
+                          {STATUS_LABEL[st]}
+                        </button>
+                      )
+                    )}
+                  </div>
+                  <button
+                    onClick={() => {
+                      setPopoutUserId(null);
+                      openProfile();
+                    }}
+                    className="w-full px-3 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold transition"
+                  >
+                    ⚙️ Изменить профиль и настройки
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* v6: Меню быстрого статуса */}
+      {showStatusMenu && me && (
+        <>
+          <div
+            className="fixed inset-0 z-[86]"
+            onClick={() => setShowStatusMenu(false)}
+          />
+          <div className="fixed left-[80px] bottom-16 z-[87] w-72 max-w-[86vw] bg-[#111214] border border-white/10 rounded-2xl shadow-2xl p-2 text-sm text-zinc-200">
+            <div className="px-2 py-1.5 text-[10px] font-bold uppercase tracking-wider text-zinc-500">
+              Установить статус
+            </div>
+            {(["online", "idle", "dnd", "invisible"] as UserStatus[]).map((st) => (
+              <button
+                key={st}
+                onClick={() => {
+                  void setMyStatus(st);
+                  setShowStatusMenu(false);
+                }}
+                className="w-full flex items-center gap-2.5 px-2 py-2 rounded-lg hover:bg-white/[0.07] text-left"
+              >
+                <span className={`w-3 h-3 rounded-full shrink-0 ${STATUS_DOT[st]}`} />
+                <span className="flex-1">
+                  <span className="block text-sm font-medium">{STATUS_LABEL[st]}</span>
+                  <span className="block text-[11px] text-zinc-500">
+                    {st === "online" && "Виден всем как «в сети»"}
+                    {st === "idle" && "Нет на месте (жёлтая точка)"}
+                    {st === "dnd" && "Звонки и сообщения без звука/уведомлений"}
+                    {st === "invisible" && "Для всех ты серый — как офлайн"}
+                  </span>
+                </span>
+                {me.status === st && <span className="text-indigo-300">✓</span>}
+              </button>
+            ))}
+            <div className="px-2 pt-2 pb-1">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-zinc-500 mb-1.5">
+                Кастомный статус
+              </div>
+              <div className="flex gap-1.5 flex-wrap mb-2">
+                {["🎮 Играю", "🎧 Слушаю музыку", "📚 Учусь", "💤 Отдыхаю", "⚽ Спорт", "🎨 Творю"].map(
+                  (preset) => (
+                    <button
+                      key={preset}
+                      onClick={() => setQuickCustomStatus(preset)}
+                      className="px-2 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[11px]"
+                    >
+                      {preset}
+                    </button>
+                  )
+                )}
+              </div>
+              <input
+                value={quickCustomStatus}
+                onChange={(e) => setQuickCustomStatus(e.target.value)}
+                placeholder="Своими словами… (пусто — убрать)"
+                maxLength={60}
+                className="w-full px-2.5 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+              />
+              <button
+                onClick={() => {
+                  void setMyStatus(me.status, quickCustomStatus.trim());
+                  setShowStatusMenu(false);
+                }}
+                className="w-full mt-2 px-3 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold"
+              >
+                Сохранить статус
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* v6: Управление сервером (роли, баннер, правила, эмодзи, баны, инвайты) */}
+      {showServerManage && activeServer && (
+        <div
+          className="fixed inset-0 bg-black/65 backdrop-blur-sm flex items-center justify-center z-[92] px-4"
+          onClick={() => setShowServerManage(false)}
+        >
+          <div
+            className="w-[580px] max-w-[95vw] max-h-[90vh] overflow-y-auto bg-[#1c1d24] text-white rounded-3xl p-6 border border-white/10 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center mb-1">
+              <h3 className="text-lg font-bold flex-1">🎭 Управление сервером</h3>
+              <button
+                onClick={() => setShowServerManage(false)}
+                className="text-zinc-400 hover:text-white px-1.5 text-lg"
+              >
+                ✕
+              </button>
+            </div>
+            <p className="text-xs text-zinc-500 mb-4">
+              «{activeServer.name}» · инвайт использован {activeServer.invite_uses ?? 0} раз
+              {activeServer.invite_expires_at
+                ? ` · истекает ${new Date(activeServer.invite_expires_at).toLocaleDateString("ru-RU")}`
+                : ""}
+            </p>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+                  Баннер сервера (URL картинки)
+                </label>
+                <input
+                  value={srvBannerUrl}
+                  onChange={(e) => setSrvBannerUrl(e.target.value)}
+                  placeholder="https://…"
+                  className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+                />
+                {srvBannerUrl && (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img src={srvBannerUrl} alt="" className="mt-2 w-full h-24 object-cover rounded-xl border border-white/10" />
+                )}
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+                  Приветствие новичкам
+                </label>
+                <textarea
+                  value={srvWelcome}
+                  onChange={(e) => setSrvWelcome(e.target.value)}
+                  rows={2}
+                  placeholder="👋 Добро пожаловать! Загляни в правила…"
+                  className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none resize-none"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+                  Правила сервера
+                </label>
+                <textarea
+                  value={srvRules}
+                  onChange={(e) => setSrvRules(e.target.value)}
+                  rows={3}
+                  placeholder="1) Без спама…"
+                  className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none resize-none"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+                    Инвайт: макс. вступлений (0 = ∞)
+                  </label>
+                  <input
+                    value={srvInviteMax}
+                    onChange={(e) => setSrvInviteMax(e.target.value)}
+                    inputMode="numeric"
+                    placeholder="∞"
+                    className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+                    Инвайт живёт дней (0 = ∞)
+                  </label>
+                  <input
+                    value={srvInviteDays}
+                    onChange={(e) => setSrvInviteDays(e.target.value)}
+                    inputMode="numeric"
+                    placeholder="∞"
+                    className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+                  />
+                </div>
+              </div>
+              <button
+                onClick={() => void saveServerManageSettings()}
+                className="px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold"
+              >
+                Сохранить настройки сервера
+              </button>
+            </div>
+
+            <div className="h-px bg-white/[0.07] my-5" />
+
+            <h4 className="font-bold text-sm mb-2">Роли</h4>
+            {(amServerOwner || hasPerm("manage_roles")) && (
+              <div className="rounded-2xl bg-black/25 border border-white/[0.06] p-3 mb-3 space-y-2.5">
+                <div className="flex gap-2">
+                  <input
+                    value={newRoleName}
+                    onChange={(e) => setNewRoleName(e.target.value)}
+                    placeholder="Название роли (например, Модератор)"
+                    className="flex-1 px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+                  />
+                  <input
+                    type="color"
+                    value={newRoleColor}
+                    onChange={(e) => setNewRoleColor(e.target.value)}
+                    className="w-11 h-10 rounded-xl bg-black/40 border border-white/10 cursor-pointer"
+                    title="Цвет роли и ника"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {ROLE_PERMISSIONS.map((perm) => (
+                    <label
+                      key={perm.id}
+                      className="flex items-start gap-2 px-2 py-1.5 rounded-lg hover:bg-white/[0.04] cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={newRolePerms.includes(perm.id)}
+                        onChange={(e) =>
+                          setNewRolePerms((prev) =>
+                            e.target.checked
+                              ? [...prev, perm.id]
+                              : prev.filter((x) => x !== perm.id)
+                          )
+                        }
+                        className="mt-0.5 accent-indigo-500"
+                      />
+                      <span>
+                        <span className="block text-xs font-semibold">{perm.label}</span>
+                        <span className="block text-[10px] text-zinc-500">{perm.desc}</span>
+                      </span>
+                    </label>
+                  ))}
+                </div>
+                <button
+                  onClick={() => void createRole()}
+                  disabled={!newRoleName.trim()}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-500/80 hover:bg-emerald-500 disabled:opacity-40 text-xs font-semibold"
+                >
+                  + Создать роль
+                </button>
+              </div>
+            )}
+            <div className="space-y-1.5">
+              {serverRoles.length === 0 && (
+                <div className="text-xs text-zinc-500">Ролей пока нет (нужен upgrade_v6.sql и кнопка выше).</div>
+              )}
+              {serverRoles.map((role) => (
+                <div
+                  key={role.id}
+                  className="flex items-center gap-2.5 px-3 py-2 rounded-xl bg-white/[0.03] border border-white/[0.05]"
+                >
+                  <span
+                    className="w-3.5 h-3.5 rounded-full shrink-0 ring-2 ring-white/10"
+                    style={{ background: role.color || "#71717a" }}
+                  />
+                  <span className="font-semibold text-sm flex-1 truncate" style={{ color: role.color || undefined }}>
+                    {role.name}
+                  </span>
+                  <span className="text-[11px] text-zinc-500 truncate">
+                    {(role.permissions ?? []).length === 0
+                      ? "без прав"
+                      : (role.permissions ?? []).includes("administrator")
+                      ? "👑 администратор"
+                      : `${(role.permissions ?? []).length} прав`}
+                  </span>
+                  {(amServerOwner || hasPerm("manage_roles")) && (
+                    <button
+                      title="Удалить роль"
+                      onClick={() => void deleteRoleById(role.id)}
+                      className="text-zinc-500 hover:text-rose-400 px-1 shrink-0"
+                    >
+                      🗑
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="h-px bg-white/[0.07] my-5" />
+
+            <h4 className="font-bold text-sm mb-2">Кастомные эмодзи сервера</h4>
+            {(amServerOwner || hasPerm("manage_server")) && (
+              <div className="flex gap-2 mb-3">
+                <input
+                  value={emojiNameInput}
+                  onChange={(e) => setEmojiNameInput(e.target.value)}
+                  placeholder="имя_эмодзи"
+                  className="w-36 px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+                />
+                <input
+                  value={emojiUrlInput}
+                  onChange={(e) => setEmojiUrlInput(e.target.value)}
+                  placeholder="https://ссылка-на-картинку…"
+                  className="flex-1 px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+                />
+                <button
+                  onClick={() => void addServerEmoji()}
+                  className="px-3 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold shrink-0"
+                >
+                  Добавить
+                </button>
+              </div>
+            )}
+            <div className="flex flex-wrap gap-2">
+              {serverEmojis.length === 0 && (
+                <span className="text-xs text-zinc-500">Эмодзи пока нет.</span>
+              )}
+              {serverEmojis.map((em) => (
+                <span
+                  key={em.id}
+                  className="group flex items-center gap-1.5 pl-1.5 pr-2 py-1 rounded-lg bg-white/[0.05] border border-white/[0.07] text-xs"
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src={em.url} alt="" className="w-6 h-6 rounded" />
+                  :{em.name}:
+                  {(amServerOwner || hasPerm("manage_server")) && (
+                    <button
+                      onClick={() => void deleteServerEmoji(em.id)}
+                      className="text-zinc-500 hover:text-rose-400 opacity-0 group-hover:opacity-100 transition"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
+
+            <div className="h-px bg-white/[0.07] my-5" />
+
+            <h4 className="font-bold text-sm mb-2">🚫 Забаненные — {serverBans.length}</h4>
+            <div className="space-y-1.5">
+              {serverBans.length === 0 && (
+                <div className="text-xs text-zinc-500">Никого нет.</div>
+              )}
+              {serverBans.map((ban) => {
+                const bp = getProfile(ban.user_id);
+                return (
+                  <div
+                    key={ban.id}
+                    className="flex items-center gap-2.5 px-3 py-2 rounded-xl bg-rose-500/[0.07] border border-rose-400/15"
+                  >
+                    <span className="w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-bold text-white overflow-hidden shrink-0" style={{ background: bp?.avatar_color ?? "#6366f1" }}>
+                      {bp?.avatar_url ? (
+                        <img src={bp.avatar_url} alt="" className="w-full h-full object-cover" />
+                      ) : (
+                        (bp?.display_name ?? "?")[0].toUpperCase()
+                      )}
+                    </span>
+                    <span className="flex-1 min-w-0">
+                      <span className="block text-sm font-semibold truncate">{bp?.display_name ?? ban.user_id.slice(0, 8)}</span>
+                      <span className="block text-[10px] text-zinc-500">
+                        @{bp?.username ?? ""} · {ban.created_at ? formatDate(ban.created_at) : ""}
+                      </span>
+                    </span>
+                    {(amServerOwner || hasPerm("ban_members")) && (
+                      <button
+                        onClick={() => void unbanUserById(ban.id)}
+                        className="px-2.5 py-1.5 rounded-lg bg-white/[0.07] hover:bg-emerald-500/25 hover:text-emerald-200 text-xs font-semibold shrink-0 transition"
+                      >
+                        Разбанить
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* v6: Управление участником сервера */}
+      {memberManageUserId && memberManageProfile && activeServer && (
+        <div
+          className="fixed inset-0 bg-black/65 backdrop-blur-sm flex items-center justify-center z-[93] px-4"
+          onClick={() => setMemberManageUserId(null)}
+        >
+          <div
+            className="w-96 max-w-[94vw] bg-[#1c1d24] text-white rounded-3xl p-5 border border-white/10 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-3 mb-4">
+              <div
+                className="w-11 h-11 rounded-full flex items-center justify-center font-bold text-white overflow-hidden shrink-0"
+                style={{ background: memberManageProfile.avatar_color }}
+              >
+                {memberManageProfile.avatar_url ? (
+                  <img src={memberManageProfile.avatar_url} alt="" className="w-full h-full object-cover" />
+                ) : (
+                  memberManageProfile.display_name[0]?.toUpperCase()
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="font-bold truncate">
+                  {memberNickname(memberManageProfile.id) ?? memberManageProfile.display_name}
+                </div>
+                <div className="text-xs text-zinc-500 truncate">@{memberManageProfile.username}</div>
+              </div>
+              <button onClick={() => setMemberManageUserId(null)} className="text-zinc-400 hover:text-white px-1 text-lg">✕</button>
+            </div>
+
+            <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1.5">
+              Роль на сервере
+            </label>
+            <select
+              value={memberManageRow?.role_id ?? ""}
+              disabled={!amServerOwner && !hasPerm("manage_roles") && !hasPerm("administrator")}
+              onChange={(e) =>
+                void updateMemberRow(
+                  memberManageProfile.id,
+                  { role_id: e.target.value || null },
+                  "Роль не применилась"
+                )
+              }
+              className="w-full px-3 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none mb-4 disabled:opacity-50"
+            >
+              <option value="">Без роли (@everyone)</option>
+              {serverRoles.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.name}
+                </option>
+              ))}
+            </select>
+
+            <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1.5">
+              Серверный ник (виден вместо имени на этом сервере)
+            </label>
+            <div className="flex gap-2 mb-4">
+              <input
+                key={`${memberManageProfile.id}-${memberManageRow?.nickname ?? ""}`}
+                id="member-nick-input"
+                defaultValue={memberManageRow?.nickname ?? ""}
+                placeholder={memberManageProfile.display_name}
+                className="flex-1 px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
+              />
+              <button
+                onClick={() => {
+                  const val = (
+                    document.getElementById("member-nick-input") as HTMLInputElement | null
+                  )?.value ?? "";
+                  void updateMemberRow(
+                    memberManageProfile.id,
+                    { nickname: val.trim() },
+                    "Ник не сохранился"
+                  );
+                }}
+                className="px-3 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.15] text-xs font-semibold"
+              >
+                Сохранить
+              </button>
+            </div>
+
+            {(amServerOwner || hasPerm("mute_members") || hasPerm("administrator")) && (
+              <div className="mb-4">
+                <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1.5">
+                  Тайм-аут (мут в текстовых каналах)
+                </label>
+                {memberMutedFor(memberManageProfile.id) ? (
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs text-amber-300 flex-1">
+                      🔇 Замьючен до{" "}
+                      {memberMutedFor(memberManageProfile.id)?.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}
+                    </span>
+                    <button
+                      onClick={() =>
+                        void updateMemberRow(
+                          memberManageProfile.id,
+                          { muted_until: null },
+                          "Мут не снялся"
+                        )
+                      }
+                      className="px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 text-xs font-semibold"
+                    >
+                      Снять мут
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex gap-2">
+                    {[
+                      { label: "10 мин", min: 10 },
+                      { label: "1 час", min: 60 },
+                      { label: "24 часа", min: 1440 },
+                    ].map((d) => (
+                      <button
+                        key={d.min}
+                        onClick={() =>
+                          void updateMemberRow(
+                            memberManageProfile.id,
+                            {
+                              muted_until: new Date(
+                                Date.now() + d.min * 60 * 1000
+                              ).toISOString(),
+                            },
+                            "Мут не сработал"
+                          )
+                        }
+                        className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 text-amber-200 text-xs font-semibold"
+                      >
+                        {d.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex gap-2 pt-1 border-t border-white/[0.07]">
+              {(amServerOwner || hasPerm("kick_members") || hasPerm("administrator")) && (
+                <button
+                  onClick={() => void kickMember(memberManageProfile.id)}
+                  className="flex-1 px-3 py-2 rounded-xl bg-white/[0.06] hover:bg-amber-500/25 hover:text-amber-200 text-xs font-semibold transition"
+                >
+                  Кикнуть
+                </button>
+              )}
+              {(amServerOwner || hasPerm("ban_members") || hasPerm("administrator")) && (
+                <button
+                  onClick={() => void banMemberUser(memberManageProfile.id)}
+                  className="flex-1 px-3 py-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/40 text-rose-200 text-xs font-semibold transition"
+                >
+                  🚫 Забанить
+                </button>
+              )}
+              <button
+                onClick={() => setMemberManageUserId(null)}
+                className="flex-1 px-3 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-semibold transition"
+              >
+                Закрыть
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* v6: Групповой звонок — выбор друзей */}
+      {showGroupCall && (
+        <div
+          className="fixed inset-0 bg-black/65 backdrop-blur-sm flex items-center justify-center z-[92] px-4"
+          onClick={() => setShowGroupCall(false)}
+        >
+          <div
+            className="w-[420px] max-w-[94vw] max-h-[86vh] flex flex-col bg-[#1c1d24] text-white rounded-3xl p-6 border border-white/10 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-lg font-bold mb-1">📞 Групповой звонок</h3>
+            <p className="text-xs text-zinc-400 mb-4 leading-relaxed">
+              Выбери друзей — каждый получит входящий звонок. Все будете в одной
+              голосовой комнате (mesh тянет до ~5 человек с хорошей сетью).
+            </p>
+            <div className="overflow-y-auto space-y-1.5 pr-1">
+              {profiles.filter((pp) => friendIds.has(pp.id)).length === 0 && (
+                <div className="text-sm text-zinc-500 py-4 text-center">
+                  Пока нет друзей. Добавь кого-нибудь во вкладке «Друзья».
+                </div>
+              )}
+              {profiles
+                .filter((pp) => friendIds.has(pp.id))
+                .map((pp) => {
+                  const checked = groupSelected.includes(pp.id);
+                  return (
+                    <button
+                      key={pp.id}
+                      onClick={() =>
+                        setGroupSelected((prev) =>
+                          checked
+                            ? prev.filter((x) => x !== pp.id)
+                            : [...prev, pp.id]
+                        )
+                      }
+                      className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl border text-left transition ${
+                        checked
+                          ? "border-emerald-400/50 bg-emerald-500/10"
+                          : "border-white/[0.06] bg-white/[0.03] hover:bg-white/[0.06]"
+                      }`}
+                    >
+                      <span
+                        className={`w-5 h-5 rounded-md border flex items-center justify-center text-[11px] shrink-0 ${
+                          checked
+                            ? "bg-emerald-500 border-emerald-400 text-white"
+                            : "border-zinc-500 text-transparent"
+                        }`}
+                      >
+                        ✓
+                      </span>
+                      <span
+                        className="w-9 h-9 rounded-full flex items-center justify-center text-sm font-bold text-white overflow-hidden shrink-0"
+                        style={{ background: pp.avatar_color }}
+                      >
+                        {pp.avatar_url ? (
+                          <img src={pp.avatar_url} alt="" className="w-full h-full object-cover" />
+                        ) : (
+                          pp.display_name[0]?.toUpperCase()
+                        )}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block font-semibold text-sm truncate">{pp.display_name}</span>
+                        <span className="block text-[11px] text-zinc-500 truncate">
+                          {STATUS_LABEL[pp.status]}
+                          {pp.custom_status ? ` · ${pp.custom_status}` : ""}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+            </div>
+            <div className="flex gap-2 mt-4">
+              <button
+                onClick={() => setShowGroupCall(false)}
+                className="flex-1 px-4 py-2.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] text-sm font-semibold"
+              >
+                Отмена
+              </button>
+              <button
+                disabled={groupSelected.length === 0}
+                onClick={() => void startGroupCall(groupSelected)}
+                className="flex-1 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-sm font-semibold"
+              >
+                📞 Позвонить ({groupSelected.length})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* v6: Быстрый переход Ctrl+K */}
+      {showQuickSwitch && (
+        <div
+          className="fixed inset-0 bg-black/65 backdrop-blur-sm flex items-start justify-center z-[94] px-4 pt-[10vh]"
+          onClick={() => setShowQuickSwitch(false)}
+        >
+          <div
+            className="w-[540px] max-w-[95vw] bg-[#1c1d24] text-white rounded-3xl border border-white/10 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <input
+              autoFocus
+              value={quickQuery}
+              onChange={(e) => setQuickQuery(e.target.value)}
+              placeholder="Куда переходим? Канал или друг по имени… (Ctrl+K)"
+              className="w-full px-5 py-4 bg-transparent text-sm outline-none border-b border-white/[0.07]"
+            />
+            <div className="max-h-[50vh] overflow-y-auto p-2">
+              {textChannels
+                .filter((c) =>
+                  c.name.toLowerCase().includes(quickQuery.toLowerCase())
+                )
+                .map((c) => (
+                  <button
+                    key={c.id}
+                    onClick={() => {
+                      setShowQuickSwitch(false);
+                      setQuickQuery("");
+                      setMode("server");
+                      setViewSaved(false);
+                      setActiveChannelId(c.id);
+                      setViewVoiceStage(false);
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-white/[0.06] text-left text-sm"
+                  >
+                    <span className="text-zinc-500">#</span>
+                    <span className="truncate flex-1">{c.name}</span>
+                    <span className="text-[10px] text-zinc-600">
+                      {c.category || "канал"}
+                    </span>
+                  </button>
+                ))}
+              {profiles
+                .filter(
+                  (pp) =>
+                    pp.id !== session.user.id &&
+                    (pp.display_name
+                      .toLowerCase()
+                      .includes(quickQuery.toLowerCase()) ||
+                      pp.username
+                        .toLowerCase()
+                        .includes(quickQuery.toLowerCase()))
+                )
+                .slice(0, 12)
+                .map((pp) => (
+                  <button
+                    key={pp.id}
+                    onClick={() => {
+                      setShowQuickSwitch(false);
+                      setQuickQuery("");
+                      setMode("dm");
+                      setViewSaved(false);
+                      setActiveDmUserId(pp.id);
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-white/[0.06] text-left text-sm"
+                  >
+                    <span
+                      className="w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white overflow-hidden shrink-0"
+                      style={{ background: pp.avatar_color }}
+                    >
+                      {pp.avatar_url ? (
+                        <img src={pp.avatar_url} alt="" className="w-full h-full object-cover" />
+                      ) : (
+                        pp.display_name[0]?.toUpperCase()
+                      )}
+                    </span>
+                    <span className="truncate flex-1">{pp.display_name}</span>
+                    <span className="text-[10px] text-zinc-600 flex items-center gap-1">
+                      <span className={`w-2 h-2 rounded-full ${STATUS_DOT[pp.status]}`} />
+                      {STATUS_LABEL[pp.status]}
+                    </span>
+                  </button>
+                ))}
+              {quickQuery.trim() &&
+                textChannels.filter((c) =>
+                  c.name.toLowerCase().includes(quickQuery.toLowerCase())
+                ).length === 0 &&
+                profiles.filter(
+                  (pp) =>
+                    pp.id !== session.user.id &&
+                    pp.display_name
+                      .toLowerCase()
+                      .includes(quickQuery.toLowerCase())
+                ).length === 0 && (
+                  <div className="text-center text-sm text-zinc-500 py-6">
+                    Ничего не нашлось по «{quickQuery}»
+                  </div>
+                )}
             </div>
           </div>
         </div>

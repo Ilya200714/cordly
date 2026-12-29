@@ -25,6 +25,8 @@ interface SettingsModalProps {
     custom_status: string;
     avatar_color: string;
     avatar_url: string | null;
+    bio?: string;
+    banner_url?: string | null;
   }) => Promise<void>;
   onSignOut: () => void;
   onClose: () => void;
@@ -46,8 +48,14 @@ export function SettingsModal({
   const [custom, setCustom] = useState(me.custom_status || "");
   const [color, setColor] = useState(me.avatar_color);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(me.avatar_url ?? null);
+  const [bio, setBio] = useState(me.bio || "");
+  const [bannerUrl, setBannerUrl] = useState<string | null>(me.banner_url ?? null);
   const [uploading, setUploading] = useState(false);
+  const [notifPerm, setNotifPerm] = useState<string>(
+    typeof Notification !== "undefined" ? Notification.permission : "unsupported"
+  );
   const avatarInputRef = useRef<HTMLInputElement>(null);
+  const bannerInputRef = useRef<HTMLInputElement>(null);
   const [soundOn, setSoundOn] = useState(isSoundEnabled());
   const [saving, setSaving] = useState(false);
 
@@ -115,6 +123,45 @@ export function SettingsModal({
     }
   };
 
+  const handleBannerUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = "";
+    setUploading(true);
+    try {
+      const ext = file.name.split(".").pop() || "png";
+      const path = `banners/${me.id}_${Date.now()}.${ext}`;
+      const { error } = await supabase.storage
+        .from("chat-images")
+        .upload(path, file, { upsert: true });
+      if (!error) {
+        const { data } = supabase.storage.from("chat-images").getPublicUrl(path);
+        setBannerUrl(data.publicUrl);
+      } else {
+        const reader = new FileReader();
+        reader.onload = () => setBannerUrl(String(reader.result));
+        reader.readAsDataURL(file);
+      }
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const enableNotifications = async () => {
+    if (typeof Notification === "undefined") return;
+    const perm = await Notification.requestPermission();
+    setNotifPerm(perm);
+    if (perm === "granted" && "serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        await reg.showNotification("Cordly: уведомления включены 🔔", {
+          body: "Теперь звонки и сообщения прилетят, даже если вкладка в фоне.",
+        });
+      } catch {}
+    }
+  };
+
   const handleSave = async () => {
     setSaving(true);
     await onSaveProfile({
@@ -123,6 +170,8 @@ export function SettingsModal({
       custom_status: custom.trim(),
       avatar_color: color,
       avatar_url: avatarUrl,
+      bio: bio.trim().slice(0, 190),
+      banner_url: bannerUrl,
     });
     setSaving(false);
   };
@@ -280,6 +329,63 @@ export function SettingsModal({
                     placeholder="Чем занимаешься?"
                     className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none"
                   />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+                    О себе (био) — видна в профиле
+                  </label>
+                  <textarea
+                    value={bio}
+                    onChange={(e) => setBio(e.target.value.slice(0, 190))}
+                    rows={3}
+                    placeholder="Расскажи о себе…"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none resize-none"
+                  />
+                  <div className="text-right text-[11px] text-zinc-500">
+                    {bio.length}/190
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-2">
+                    Баннер профиля
+                  </label>
+                  <div className="h-24 rounded-xl overflow-hidden border border-white/10 bg-gradient-to-br from-indigo-600 to-violet-700 flex items-center justify-center">
+                    {bannerUrl ? (
+                      <img src={bannerUrl} alt="" className="w-full h-full object-cover" />
+                    ) : (
+                      <span className="text-xs text-white/70">
+                        Баннера нет — будет градиент
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    ref={bannerInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={handleBannerUpload}
+                  />
+                  <div className="flex gap-2 mt-2">
+                    <button
+                      type="button"
+                      onClick={() => bannerInputRef.current?.click()}
+                      disabled={uploading}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold"
+                    >
+                      {uploading ? "Загрузка…" : "🖼 Загрузить баннер"}
+                    </button>
+                    {bannerUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setBannerUrl(null)}
+                        className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-zinc-300"
+                      >
+                        Убрать
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div>
@@ -490,6 +596,18 @@ export function SettingsModal({
                     <button onClick={() => sounds.screenShareStart()} className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs">
                       🖥 Старт демки
                     </button>
+                    <button onClick={() => sounds.incomingRingTest()} className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs">
+                      📲 Входящий звонок
+                    </button>
+                    <button onClick={() => sounds.outgoingRingTest()} className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs">
+                      ☎️ Гудки исходящего
+                    </button>
+                    <button onClick={() => sounds.callConnected()} className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs">
+                      ✅ Соединение
+                    </button>
+                    <button onClick={() => sounds.callEnded()} className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs">
+                      📴 Завершение
+                    </button>
                   </div>
                 </div>
               </div>
@@ -499,6 +617,37 @@ export function SettingsModal({
           {tab === "notifications" && (
             <div className="space-y-5">
               <h2 className="text-xl font-bold">Уведомления</h2>
+              <div className="bg-[#181920] border border-white/10 rounded-2xl p-5 space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="font-semibold text-sm">
+                      Браузерные уведомления
+                    </div>
+                    <div className="text-xs text-zinc-400 leading-relaxed">
+                      Входящие звонки и сообщения будут приходить уведомлением
+                      Windows/браузера, даже когда вкладка Cordly в фоне. Сейчас:{" "}
+                      <span className="text-zinc-200 font-semibold">
+                        {notifPerm === "granted"
+                          ? "включены ✅"
+                          : notifPerm === "denied"
+                          ? "запрещены в браузере ⛔"
+                          : "выключены"}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => void enableNotifications()}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold shrink-0"
+                  >
+                    Включить 🔔
+                  </button>
+                </div>
+                <p className="text-[11px] text-zinc-500 leading-relaxed">
+                  Честно: полностью закрытый браузер без открытого сайта
+                  уведомлять не сможет — для этого нужен серверный Web Push.
+                  С открытым сайтом (даже в другой вкладке/в фоне) работает всё.
+                </p>
+              </div>
               <div className="bg-[#181920] border border-white/10 rounded-2xl p-5 flex items-center justify-between">
                 <div>
                   <div className="font-semibold text-sm">Звук новых сообщений</div>
@@ -527,6 +676,20 @@ export function SettingsModal({
                 <div className="flex justify-between">
                   <span className="text-zinc-300">Закрыть окно / настройки</span>
                   <kbd className="px-2 py-0.5 rounded bg-black/40 border border-white/10 text-xs">Esc</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-zinc-300">
+                    Push-to-talk (удерживать, если включён PTT в звонке)
+                  </span>
+                  <kbd className="px-2 py-0.5 rounded bg-black/40 border border-white/10 text-xs">Space</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-zinc-300">Быстрый переход к каналу/другу</span>
+                  <kbd className="px-2 py-0.5 rounded bg-black/40 border border-white/10 text-xs">Ctrl+K</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-zinc-300">Вставить картинку из буфера</span>
+                  <kbd className="px-2 py-0.5 rounded bg-black/40 border border-white/10 text-xs">Ctrl+V</kbd>
                 </div>
               </div>
             </div>

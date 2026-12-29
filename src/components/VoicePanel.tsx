@@ -41,7 +41,14 @@ interface VoiceStageProps {
   onRemoveFriend?: (userId: string) => void;
   onInviteToServer?: (userId: string) => void;
   isFriend?: (userId: string) => boolean;
+  /** Компактный мини-плеер звонка в углу экрана */
+  mini?: boolean;
+  onToggleMinimize?: () => void;
+  /** Вызывается один раз, когда первый собеседник реально соединился (медиа пошло) */
+  onFirstRemoteConnected?: () => void;
 }
+
+export type ScreenQuality = "720" | "1080" | "fps";
 
 // ============================================================
 // WebRTC mesh: сигналинг через Supabase Realtime (presence+broadcast),
@@ -95,6 +102,8 @@ interface PeerRuntime extends MeshPeer {
   polite: boolean;
   screenTrackId?: string;
   pendingCandidates: RTCIceCandidateInit[];
+  restartAttempts: number;
+  disconnectTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface SignalPayload {
@@ -130,9 +139,19 @@ interface VoiceMeshContextValue {
   setPeerVolume: (connId: string, volume: number) => void;
   setPeerMuted: (connId: string, muted: boolean) => void;
   setHiddenVideo: (connId: string, hidden: boolean) => void;
+  /** Эффективная громкость через WebAudio GainNode (0..2, >1 = усиление) */
+  setPeerGain: (connId: string, gain: number) => void;
+  /** Для каких собеседников звук уже идёт через GainNode (элемент <audio> тогда замьючен) */
+  gainActive: Record<string, boolean>;
   setMicEnabled: (on: boolean) => Promise<void>;
   toggleCamera: () => Promise<void>;
-  toggleScreen: () => Promise<void>;
+  toggleScreen: (quality?: ScreenQuality) => Promise<void>;
+  /** Качество связи по собеседникам (RTT/потери) + состояние соединения */
+  peerStats: Record<
+    string,
+    { rttMs: number; packetLoss: number; jitterMs: number; state: string }
+  >;
+  anyPeerConnected: boolean;
 }
 
 const VoiceMeshContext = createContext<VoiceMeshContextValue | null>(null);
@@ -160,6 +179,9 @@ export function VoiceStage({
   onRemoveFriend,
   onInviteToServer,
   isFriend,
+  mini = false,
+  onToggleMinimize,
+  onFirstRemoteConnected,
 }: VoiceStageProps) {
   const mesh = useContext(VoiceMeshContext);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -169,6 +191,117 @@ export function VoiceStage({
     x: number;
     y: number;
   } | null>(null);
+  const [spotlightConnId, setSpotlightConnId] = useState<string | null>(null);
+  const [screenQuality, setScreenQuality] = useState<ScreenQuality>("1080");
+  const [pttMode, setPttMode] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      localStorage.getItem("cordly_ptt") === "on"
+  );
+  const [pttActive, setPttActive] = useState(false);
+  const [callStartedAt, setCallStartedAt] = useState<number | null>(null);
+  const [nowTick, setNowTick] = useState(Date.now());
+  const firstConnectedNotifiedRef = useRef(false);
+
+  // Таймер звонка идёт с момента первого реального соединения
+  useEffect(() => {
+    if (mesh?.anyPeerConnected && !callStartedAt) {
+      setCallStartedAt(Date.now());
+    }
+  }, [mesh?.anyPeerConnected, callStartedAt]);
+  useEffect(() => {
+    if (!callStartedAt) return;
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [callStartedAt]);
+
+  // Один раз сообщаем наружу: собеседник соединился (остановить гудки, таймаут)
+  useEffect(() => {
+    if (mesh?.anyPeerConnected && !firstConnectedNotifiedRef.current) {
+      firstConnectedNotifiedRef.current = true;
+      onFirstRemoteConnected?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mesh?.anyPeerConnected]);
+
+  // Не даём экрану уснуть во время долгого звонка
+  useEffect(() => {
+    if (!mesh?.anyPeerConnected) return;
+    let lock: { release: () => Promise<void> } | null = null;
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (t: string) => Promise<{ release: () => Promise<void> }> };
+    };
+    nav.wakeLock
+      ?.request("screen")
+      .then((l) => {
+        lock = l;
+      })
+      .catch(() => {});
+    return () => {
+      lock?.release().catch(() => {});
+    };
+  }, [mesh?.anyPeerConnected]);
+
+  // Push-to-talk: пробел удерживается (не в полях ввода)
+  useEffect(() => {
+    if (!pttMode) {
+      setPttActive(false);
+      return;
+    }
+    const isTypingTarget = () => {
+      const el = document.activeElement as HTMLElement | null;
+      if (!el) return false;
+      const tag = el.tagName;
+      return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        el.isContentEditable
+      );
+    };
+    const down = (e: KeyboardEvent) => {
+      if (e.code === "Space" && !isTypingTarget()) {
+        e.preventDefault();
+        setPttActive(true);
+      }
+    };
+    const up = (e: KeyboardEvent) => {
+      if (e.code === "Space") setPttActive(false);
+    };
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+      setPttActive(false);
+    };
+  }, [pttMode]);
+
+  const formatCallDuration = () => {
+    if (!callStartedAt) return "";
+    const sec = Math.max(0, Math.floor((nowTick - callStartedAt) / 1000));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    const mm = String(m).padStart(2, "0");
+    const ss = String(s).padStart(2, "0");
+    return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+  };
+
+  const qualityBars = (connId: string) => {
+    const st = mesh?.peerStats[connId];
+    if (!st) return { bars: 0, title: "Нет данных о связи" };
+    if (st.state === "failed" || st.state === "disconnected")
+      return { bars: 1, title: `Переподключение… ${st.state}` };
+    if (st.state !== "connected" && st.state !== "completed")
+      return { bars: 2, title: "Подключение…" };
+    const lossPct = Math.round(st.packetLoss * 100);
+    const title = `Пинг ${Math.round(st.rttMs)} мс · потери ${lossPct}% · джиттер ${Math.round(st.jitterMs)} мс`;
+    if (st.rttMs > 0 && st.rttMs < 180 && st.packetLoss < 0.03)
+      return { bars: 4, title };
+    if (st.rttMs < 350 && st.packetLoss < 0.08) return { bars: 3, title };
+    return { bars: 2, title };
+  };
 
   const localCamStream = useMemo(
     () => (mesh?.localCamTrack ? new MediaStream([mesh.localCamTrack]) : null),
@@ -220,17 +353,25 @@ export function VoiceStage({
     return tiles;
   }, [mesh, localScreenStream]);
 
-  // Синхронизация микрофона с пропсами (сайдбар/дефен)
+  // Синхронизация микрофона с пропсами (сайдбар/дефен) + push-to-talk
   useEffect(() => {
     if (!mesh || !mesh.ready) return;
-    const desired = !deafened && !micMuted;
+    const desired = !deafened && !micMuted && (!pttMode || pttActive);
     if (desired && (!mesh.isMicOn || !mesh.localMicTrack)) {
       void mesh.setMicEnabled(true);
     } else if (!desired && mesh.isMicOn) {
       void mesh.setMicEnabled(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mesh?.ready, deafened, micMuted, mesh?.isMicOn, mesh?.localMicTrack]);
+  }, [
+    mesh?.ready,
+    deafened,
+    micMuted,
+    mesh?.isMicOn,
+    mesh?.localMicTrack,
+    pttMode,
+    pttActive,
+  ]);
 
   // Видеозвонок в ЛС: камеру включаем сами один раз при входе
   useEffect(() => {
@@ -241,18 +382,42 @@ export function VoiceStage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoCamera, mesh?.ready, mesh?.isCamOn]);
 
-  // Дефен + персональная громкость/мьют каждого собеседника
+  // Дефен + персональная громкость/мьют каждого собеседника + выбранные динамики.
+  // ВНИМАНИЕ: HTMLMediaElement.volume допустим только в [0,1] — значение >1
+  // бросает DOMException и роняет всё приложение. Поэтому громкость >100%
+  // идёт через WebAudio GainNode (mesh.setPeerGain), а в элемент пишем clamp.
   useEffect(() => {
     if (!mesh) return;
+    const speakerId = localStorage.getItem("cordly_speaker_id") || "";
     containerRef.current
       ?.querySelectorAll<HTMLAudioElement>("audio[data-conn]")
       .forEach((el) => {
         const cid = el.dataset.conn || "";
         const muted = deafened || !!mesh.mutedPeers[cid];
-        el.muted = muted;
-        el.volume = muted ? 0 : (mesh.peerVolume[cid] ?? 1);
+        const vol = mesh.peerVolume[cid] ?? 1;
+        mesh.setPeerGain(cid, muted ? 0 : vol);
+        if (mesh.gainActive[cid]) {
+          // Звук уже идёт через GainNode — элемент глушим, иначе будет двойной вывод
+          el.muted = true;
+        } else {
+          el.muted = muted;
+          el.volume = muted ? 0 : Math.min(1, Math.max(0, vol));
+        }
+        if (speakerId) {
+          const withSink = el as HTMLAudioElement & {
+            setSinkId?: (id: string) => Promise<void>;
+          };
+          withSink.setSinkId?.(speakerId).catch(() => {});
+        }
       });
-  }, [deafened, mesh?.peers, mesh?.peerVolume, mesh?.mutedPeers]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    deafened,
+    mesh?.peers,
+    mesh?.peerVolume,
+    mesh?.mutedPeers,
+    mesh?.gainActive,
+  ]);
 
   // Участники наружу (для сайдбара в серверном режиме)
   const membersKey = participants
@@ -294,6 +459,7 @@ export function VoiceStage({
   }
 
   const toggleMic = () => {
+    if (pttMode) return; // в PTT микрофоном управляет удержание пробела/кнопки
     if (deafened) {
       sounds.undeafen();
       setDeafened(false);
@@ -314,7 +480,7 @@ export function VoiceStage({
   const toggleScreen = () => {
     if (mesh.isScreenOn) sounds.screenShareStop();
     else sounds.screenShareStart();
-    void mesh.toggleScreen();
+    void mesh.toggleScreen(screenQuality);
   };
 
   const menuPeer = userMenu
@@ -335,10 +501,16 @@ export function VoiceStage({
       ref={containerRef}
       className="flex-1 flex flex-col min-h-0 bg-[#0b0c10] relative overflow-hidden"
     >
-      {(mesh.micError ||
-        !mesh.ready ||
-        participants.length <= 1 ||
-        (!deafened && !micMuted && !mesh.isMicOn)) && (
+      {callStartedAt && formatCallDuration() && (
+        <div className="absolute left-3 top-3 z-20 px-2.5 py-1 rounded-lg bg-black/60 backdrop-blur text-xs font-medium text-white tabular-nums">
+          📞 {formatCallDuration()}
+        </div>
+      )}
+      {!mini &&
+        (mesh.micError ||
+          !mesh.ready ||
+          participants.length <= 1 ||
+          (!deafened && !micMuted && !mesh.isMicOn && (!pttMode || !pttActive))) && (
         <div className="shrink-0 px-4 pt-3 flex justify-center">
           <div className="max-w-3xl w-full rounded-xl border border-amber-400/25 bg-amber-500/10 text-amber-200 text-xs leading-relaxed px-3.5 py-2.5 text-center">
             {mesh.micError ? (
@@ -367,6 +539,14 @@ export function VoiceStage({
                 голосовой канал или принять DM-звонок.
                 {roomName ? ` Комната: …${roomName.slice(-8)}.` : ""}
               </>
+            ) : Object.values(mesh.peerStats).some(
+                (s) =>
+                  s.state === "disconnected" || s.state === "failed"
+              ) ? (
+              <>
+                Связь нестабильна — автоматически переподключаемся, звонок не
+                оборвётся.
+              </>
             ) : (
               <>Ваш микрофон сейчас выключен — собеседник вас не слышит.</>
             )}
@@ -376,10 +556,10 @@ export function VoiceStage({
 
       <div
         className={`flex-1 min-h-0 flex items-center justify-center overflow-y-auto ${
-          dmCall ? "p-4" : "p-6"
+          mini ? "p-2" : dmCall ? "p-4" : "p-6"
         }`}
       >
-        <div className={`grid ${gridCols} gap-4 w-full mx-auto`}>
+        <div className={`grid ${gridCols} ${mini ? "gap-2" : "gap-4"} w-full mx-auto`}>
           {screenTiles.map((st) => (
             <div
               key={`screen-${st.id}`}
@@ -422,6 +602,9 @@ export function VoiceStage({
             return (
               <div
                 key={p.connId}
+                onDoubleClick={() =>
+                  setSpotlightConnId((cur) => (cur === p.connId ? null : p.connId))
+                }
                 onContextMenu={(e) => {
                   if (!p.isLocal) {
                     e.preventDefault();
@@ -429,8 +612,14 @@ export function VoiceStage({
                   }
                 }}
                 className={`relative overflow-hidden flex items-center justify-center transition-all ${
+                  spotlightConnId === p.connId
+                    ? "col-span-2 row-span-2 ring-2 ring-indigo-400 "
+                    : ""
+                }${
                   dmCall
-                    ? `h-44 md:h-52 rounded-2xl border-2 bg-black ${
+                    ? `rounded-2xl border-2 bg-black ${
+                        mini ? "h-28" : "h-44 md:h-52"
+                      } ${
                         speaking
                           ? "border-emerald-400"
                           : "border-transparent"
@@ -463,6 +652,25 @@ export function VoiceStage({
                         if (el && el.srcObject !== p.stream) el.srcObject = p.stream;
                       }}
                     />
+                    <button
+                      onClick={() =>
+                        setSpotlightConnId((cur) =>
+                          cur === p.connId ? null : p.connId
+                        )
+                      }
+                      title={
+                        spotlightConnId === p.connId
+                          ? "Открепить участника"
+                          : "Закрепить участника крупно (spotlight)"
+                      }
+                      className={`absolute right-12 top-3 px-2 py-1 rounded-lg text-xs text-white ${
+                        spotlightConnId === p.connId
+                          ? "bg-indigo-600/90 hover:bg-indigo-500/90"
+                          : "bg-black/60 hover:bg-black/80"
+                      }`}
+                    >
+                      📌
+                    </button>
                     <button
                       onClick={(e) => {
                         const tile = e.currentTarget.parentElement;
@@ -509,6 +717,29 @@ export function VoiceStage({
                       🔕
                     </span>
                   )}
+                  {!p.isLocal &&
+                    (() => {
+                      const q = qualityBars(p.connId);
+                      return (
+                        <span
+                          className="text-[10px] leading-none tracking-tighter"
+                          title={q.title}
+                        >
+                          <span
+                            className={
+                              q.bars >= 3
+                                ? "text-emerald-400"
+                                : q.bars === 2
+                                ? "text-amber-300"
+                                : "text-rose-400"
+                            }
+                          >
+                            {"▂▄"[0]}
+                            {"▅▆▇".slice(0, Math.max(0, q.bars - 1))}
+                          </span>
+                        </span>
+                      );
+                    })()}
                   {!p.isLocal && (
                     <button
                       onClick={(e) => {
@@ -671,17 +902,53 @@ export function VoiceStage({
       )}
 
       <div className={`shrink-0 flex justify-center px-4 ${dmCall ? "pb-4" : "pb-6"}`}>
-        <div className="flex items-center gap-2 bg-[#1c1d24]/95 backdrop-blur-xl border border-white/10 rounded-2xl px-3 py-2 shadow-2xl">
+        <div className="flex flex-wrap items-center justify-center gap-2 bg-[#1c1d24]/95 backdrop-blur-xl border border-white/10 rounded-2xl px-3 py-2 shadow-2xl max-w-full">
           <button
             onClick={toggleMic}
-            title={mesh.isMicOn ? "Выключить микрофон" : "Включить микрофон"}
-            className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg transition ${
+            onPointerDown={() => {
+              if (pttMode) setPttActive(true);
+            }}
+            onPointerUp={() => {
+              if (pttMode) setPttActive(false);
+            }}
+            onPointerLeave={() => {
+              if (pttMode) setPttActive(false);
+            }}
+            title={
+              pttMode
+                ? "PTT: удерживай пробел или эту кнопку, чтобы говорить"
+                : mesh.isMicOn
+                ? "Выключить микрофон"
+                : "Включить микрофон"
+            }
+            className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg transition select-none ${
               mesh.isMicOn
                 ? "bg-white/[0.08] hover:bg-white/[0.15] text-white"
                 : "bg-rose-500/20 text-rose-400 hover:bg-rose-500/30"
-            }`}
+            } ${pttMode && pttActive ? "ring-2 ring-emerald-400" : ""}`}
           >
             {mesh.isMicOn ? "🎤" : "🔇"}
+          </button>
+
+          <button
+            onClick={() => {
+              const next = !pttMode;
+              setPttMode(next);
+              localStorage.setItem("cordly_ptt", next ? "on" : "off");
+              if (!next) setPttActive(false);
+            }}
+            title={
+              pttMode
+                ? "Push-to-talk включён: микрофон работает только при удержании пробела. Нажми, чтобы выключить"
+                : "Включить push-to-talk (говорить только при удержании пробела)"
+            }
+            className={`h-11 px-2.5 rounded-xl flex items-center justify-center text-xs font-bold transition ${
+              pttMode
+                ? "bg-emerald-500/25 text-emerald-300"
+                : "bg-white/[0.08] hover:bg-white/[0.15] text-zinc-300"
+            }`}
+          >
+            PTT
           </button>
 
           <button
@@ -718,6 +985,19 @@ export function VoiceStage({
             📷
           </button>
 
+          {!mesh.isScreenOn && (
+            <select
+              value={screenQuality}
+              onChange={(e) => setScreenQuality(e.target.value as ScreenQuality)}
+              title="Качество демонстрации экрана"
+              className="h-11 rounded-xl bg-white/[0.08] hover:bg-white/[0.15] text-zinc-200 text-xs font-semibold px-1.5 outline-none [&>option]:bg-[#1c1d24]"
+            >
+              <option value="720">720p</option>
+              <option value="1080">1080p</option>
+              <option value="fps">1080p 60fps</option>
+            </select>
+          )}
+
           <button
             onClick={toggleScreen}
             title="Демонстрация экрана"
@@ -729,6 +1009,28 @@ export function VoiceStage({
           >
             🖥
           </button>
+
+          {!mini && (
+            <button
+              onClick={() =>
+                containerRef.current?.requestFullscreen?.().catch(() => {})
+              }
+              title="Сцена на весь экран"
+              className="w-11 h-11 rounded-xl flex items-center justify-center text-lg transition bg-white/[0.08] hover:bg-white/[0.15] text-zinc-300"
+            >
+              ⛶
+            </button>
+          )}
+
+          {onToggleMinimize && (
+            <button
+              onClick={onToggleMinimize}
+              title={mini ? "Развернуть звонок" : "Свернуть звонок в мини-плеер"}
+              className="w-11 h-11 rounded-xl flex items-center justify-center text-lg transition bg-white/[0.08] hover:bg-white/[0.15] text-zinc-300"
+            >
+              {mini ? "⤢" : "⤓"}
+            </button>
+          )}
 
           <button
             onClick={onLeave}
@@ -762,7 +1064,9 @@ export function VoiceConnection({
   const joinedAtRef = useRef(Date.now());
   const channelRef = useRef<RealtimeChannel | null>(null);
   const peersRef = useRef<Map<string, PeerRuntime>>(new Map());
-  const initiateOfferRef = useRef<(peer: PeerRuntime) => Promise<void>>(async () => {});
+  const initiateOfferRef = useRef<
+    (peer: PeerRuntime, iceRestart?: boolean) => Promise<void>
+  >(async () => {});
 
   const micTrackRef = useRef<MediaStreamTrack | null>(null);
   const camTrackRef = useRef<MediaStreamTrack | null>(null);
@@ -778,10 +1082,26 @@ export function VoiceConnection({
   const [isCamOn, setIsCamOn] = useState(false);
   const [isScreenOn, setIsScreenOn] = useState(false);
   const [micError, setMicError] = useState<string | null>(null);
+  const [peerStats, setPeerStats] = useState<
+    Record<
+      string,
+      { rttMs: number; packetLoss: number; jitterMs: number; state: string }
+    >
+  >({});
+  const [anyPeerConnected, setAnyPeerConnected] = useState(false);
   const [speakingByConn, setSpeakingByConn] = useState<Record<string, boolean>>({});
   const [peerVolumeMap, setPeerVolumeMap] = useState<Record<string, number>>({});
   const [mutedPeersMap, setMutedPeersMap] = useState<Record<string, boolean>>({});
   const [hiddenVideoMap, setHiddenVideoMap] = useState<Record<string, boolean>>({});
+  // WebAudio GainNode на собеседника: честная громкость 0..200% (усиление >100%)
+  const gainNodesRef = useRef<
+    Map<
+      string,
+      { source: MediaStreamAudioSourceNode; gain: GainNode; trackId: string }
+    >
+  >(new Map());
+  const effectiveGainRef = useRef<Record<string, number>>({});
+  const [gainActive, setGainActive] = useState<Record<string, boolean>>({});
 
   const setPeerVolume = useCallback((connId: string, volume: number) => {
     setPeerVolumeMap((prev) => ({ ...prev, [connId]: volume }));
@@ -795,6 +1115,88 @@ export function VoiceConnection({
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserCacheRef = useRef(new WeakMap<MediaStreamTrack, AnalyserNode>());
+
+  const getAudioCtx = useCallback((): AudioContext | null => {
+    if (!audioCtxRef.current) {
+      const Ctx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      if (!Ctx) return null;
+      audioCtxRef.current = new Ctx();
+    }
+    if (audioCtxRef.current.state === "suspended") {
+      void audioCtxRef.current.resume().catch(() => {});
+    }
+    return audioCtxRef.current;
+  }, []);
+
+  const disconnectGainNode = useCallback((connId: string) => {
+    const node = gainNodesRef.current.get(connId);
+    if (!node) return;
+    try {
+      node.source.disconnect();
+    } catch {}
+    try {
+      node.gain.disconnect();
+    } catch {}
+    gainNodesRef.current.delete(connId);
+    setGainActive((prev) => {
+      if (!prev[connId]) return prev;
+      const next = { ...prev };
+      delete next[connId];
+      return next;
+    });
+  }, []);
+
+  const ensureGainForTrack = useCallback(
+    (connId: string, track: MediaStreamTrack): boolean => {
+      const existing = gainNodesRef.current.get(connId);
+      if (existing && existing.trackId === track.id) return true;
+      if (existing) disconnectGainNode(connId);
+      try {
+        const ctx = getAudioCtx();
+        if (!ctx) return false;
+        const source = ctx.createMediaStreamSource(
+          new MediaStream([track])
+        );
+        const gain = ctx.createGain();
+        const initial = Math.min(
+          2,
+          Math.max(0, effectiveGainRef.current[connId] ?? 1)
+        );
+        gain.gain.setValueAtTime(initial, ctx.currentTime);
+        source.connect(gain);
+        gain.connect(ctx.destination);
+        gainNodesRef.current.set(connId, {
+          source,
+          gain,
+          trackId: track.id,
+        });
+        setGainActive((prev) =>
+          prev[connId] ? prev : { ...prev, [connId]: true }
+        );
+        return true;
+      } catch (e) {
+        console.warn("[VoiceMesh] gain node failed, fallback to <audio>", e);
+        return false;
+      }
+    },
+    [disconnectGainNode, getAudioCtx]
+  );
+
+  const setPeerGain = useCallback(
+    (connId: string, gainValue: number) => {
+      const clamped = Math.min(2, Math.max(0, gainValue));
+      effectiveGainRef.current[connId] = clamped;
+      const node = gainNodesRef.current.get(connId);
+      const ctx = audioCtxRef.current;
+      if (node && ctx) {
+        node.gain.gain.setTargetAtTime(clamped, ctx.currentTime, 0.03);
+      }
+    },
+    []
+  );
 
   const refreshPeers = useCallback(() => {
     setPeers(Array.from(peersRef.current.values()));
@@ -852,13 +1254,15 @@ export function VoiceConnection({
       const peer = peersRef.current.get(connId);
       if (!peer) return;
       peersRef.current.delete(connId);
+      if (peer.disconnectTimer) clearTimeout(peer.disconnectTimer);
+      disconnectGainNode(connId);
       try {
         peer.pc.close();
       } catch {}
       [micTrackRef, camTrackRef, screenTrackRef].forEach(() => {});
       refreshPeers();
     },
-    [refreshPeers]
+    [refreshPeers, disconnectGainNode]
   );
 
   const createPeer = useCallback(
@@ -880,6 +1284,7 @@ export function VoiceConnection({
         makingOffer: false,
         polite: connIdRef.current < remoteConnId,
         pendingCandidates: [],
+        restartAttempts: 0,
       };
 
       pc.ontrack = (e) => {
@@ -894,6 +1299,16 @@ export function VoiceConnection({
           }
         };
         attach(track);
+        if (track.kind === "audio") {
+          // Звук собеседника — через GainNode (громкость до 200% без краша)
+          ensureGainForTrack(remoteConnId, track);
+          track.onended = () => {
+            const node = gainNodesRef.current.get(remoteConnId);
+            if (node && node.trackId === track.id) {
+              disconnectGainNode(remoteConnId);
+            }
+          };
+        }
         if (track.kind === "video") {
           track.onmute = () => {
             peer.stream.removeTrack(track);
@@ -926,11 +1341,48 @@ export function VoiceConnection({
       };
 
       pc.onconnectionstatechange = () => {
-        if (pc.connectionState === "failed") {
-          try {
-            pc.restartIce();
-          } catch {}
+        const state = pc.connectionState;
+        setPeerStats((prev) => ({
+          ...prev,
+          [remoteConnId]: {
+            rttMs: prev[remoteConnId]?.rttMs ?? 0,
+            packetLoss: prev[remoteConnId]?.packetLoss ?? 0,
+            jitterMs: prev[remoteConnId]?.jitterMs ?? 0,
+            state,
+          },
+        }));
+        if (state === "connected") {
+          peer.restartAttempts = 0;
+          if (peer.disconnectTimer) {
+            clearTimeout(peer.disconnectTimer);
+            peer.disconnectTimer = undefined;
+          }
+          setAnyPeerConnected(true);
+          return;
         }
+        // Долгий стабильный звонок: при обрыве сети пробуем ICE-restart
+        // с нарастающей задержкой, а не умираем сразу.
+        const scheduleRestart = (delayMs: number) => {
+          if (peer.disconnectTimer) clearTimeout(peer.disconnectTimer);
+          peer.disconnectTimer = setTimeout(() => {
+            if (pc.connectionState === "closed") return;
+            if (pc.connectionState === "connected") return;
+            if (peer.restartAttempts >= 6) {
+              console.warn(
+                "[VoiceMesh] ICE restart exhausted for",
+                remoteConnId
+              );
+              return;
+            }
+            peer.restartAttempts += 1;
+            try {
+              pc.restartIce();
+            } catch {}
+            void initiateOfferRef.current(peer, true);
+          }, delayMs);
+        };
+        if (state === "disconnected") scheduleRestart(4000);
+        if (state === "failed") scheduleRestart(1200);
       };
 
       peersRef.current.set(remoteConnId, peer);
@@ -938,16 +1390,24 @@ export function VoiceConnection({
       refreshPeers();
       return peer;
     },
-    [broadcastTo, refreshPeers, syncPeerSenders]
+    [
+      broadcastTo,
+      refreshPeers,
+      syncPeerSenders,
+      ensureGainForTrack,
+      disconnectGainNode,
+    ]
   );
 
   const initiateOffer = useCallback(
-    async (peer: PeerRuntime) => {
+    async (peer: PeerRuntime, iceRestart = false) => {
       if (peer.makingOffer) return;
       peer.makingOffer = true;
       try {
         syncPeerSenders(peer);
-        const offer = await peer.pc.createOffer();
+        const offer = await peer.pc.createOffer(
+          iceRestart ? { iceRestart: true } : undefined
+        );
         await peer.pc.setLocalDescription(offer);
         broadcastTo(peer.connId, {
           type: "offer",
@@ -1132,6 +1592,7 @@ export function VoiceConnection({
         type: "leave",
       });
       peersRef.current.forEach((peer) => {
+        disconnectGainNode(peer.connId);
         try {
           peer.pc.close();
         } catch {}
@@ -1161,11 +1622,13 @@ export function VoiceConnection({
         try {
           let track = micTrackRef.current;
           if (!track || track.readyState !== "live") {
+            const micId = localStorage.getItem("cordly_mic_id") || "";
             const stream = await navigator.mediaDevices.getUserMedia({
               audio: {
-                echoCancellation: true,
-                noiseSuppression: true,
+                echoCancellation: localStorage.getItem("cordly_echo") !== "off",
+                noiseSuppression: localStorage.getItem("cordly_noise") !== "off",
                 autoGainControl: true,
+                ...(micId ? { deviceId: { exact: micId } } : {}),
               },
             });
             track = stream.getAudioTracks()[0];
@@ -1206,8 +1669,13 @@ export function VoiceConnection({
       setIsCamOn(false);
     } else {
       try {
+        const camId = localStorage.getItem("cordly_cam_id") || "";
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+          video: {
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            ...(camId ? { deviceId: { exact: camId } } : {}),
+          },
         });
         const track = stream.getVideoTracks()[0];
         camTrackRef.current = track;
@@ -1227,7 +1695,7 @@ export function VoiceConnection({
     syncAllSenders();
   }, [syncAllSenders]);
 
-  const toggleScreen = useCallback(async () => {
+  const toggleScreen = useCallback(async (quality: ScreenQuality = "1080") => {
     if (screenTrackRef.current?.readyState === "live") {
       const oldId = screenTrackRef.current.id;
       screenTrackRef.current.stop();
@@ -1247,8 +1715,14 @@ export function VoiceConnection({
       return;
     }
     try {
+      const videoConstraints: DisplayMediaStreamOptions["video"] =
+        quality === "720"
+          ? { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }
+          : quality === "fps"
+          ? { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } }
+          : { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } };
       const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: true,
+        video: videoConstraints,
         audio: false,
       });
       const track = stream.getVideoTracks()[0];
@@ -1346,6 +1820,51 @@ export function VoiceConnection({
     return () => clearInterval(id);
   }, []);
 
+  // Статистика связи каждые 2 секунды (RTT/потери/джиттер) для индикатора качества
+  useEffect(() => {
+    const id = setInterval(async () => {
+      const entries = Array.from(peersRef.current.values());
+      if (entries.length === 0) return;
+      for (const peer of entries) {
+        try {
+          const report = await peer.pc.getStats();
+          let rttMs = peerStats[peer.connId]?.rttMs ?? 0;
+          let packetLoss = peerStats[peer.connId]?.packetLoss ?? 0;
+          let jitterMs = peerStats[peer.connId]?.jitterMs ?? 0;
+          report.forEach((s) => {
+            if (s.type === "remote-inbound-rtp") {
+              if (typeof s.roundTripTime === "number")
+                rttMs = s.roundTripTime * 1000;
+              if (typeof s.fractionPacketsLost === "number")
+                packetLoss = s.fractionPacketsLost;
+              if (typeof s.jitter === "number") jitterMs = s.jitter * 1000;
+            }
+            if (
+              s.type === "candidate-pair" &&
+              (s.nominated || s.state === "succeeded") &&
+              !rttMs &&
+              typeof s.currentRoundTripTime === "number"
+            ) {
+              rttMs = s.currentRoundTripTime * 1000;
+            }
+          });
+          setPeerStats((prev) => ({
+            ...prev,
+            [peer.connId]: {
+              rttMs,
+              packetLoss,
+              jitterMs,
+              state: peer.pc.connectionState,
+            },
+          }));
+        } catch {}
+      }
+    }, 2000);
+    return () => clearInterval(id);
+    // peerStats намеренно не в deps — читаем только для фолбэка значений
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const value: VoiceMeshContextValue = {
     ready,
     peers,
@@ -1362,12 +1881,16 @@ export function VoiceConnection({
     peerVolume: peerVolumeMap,
     mutedPeers: mutedPeersMap,
     hiddenVideoPeers: hiddenVideoMap,
+    setPeerGain,
+    gainActive,
     setPeerVolume,
     setPeerMuted,
     setHiddenVideo,
     setMicEnabled,
     toggleCamera,
     toggleScreen,
+    peerStats,
+    anyPeerConnected,
   };
 
   return (

@@ -8,6 +8,8 @@ export interface Profile {
   avatar_url?: string | null;
   status: UserStatus;
   custom_status: string;
+  bio?: string;
+  banner_url?: string | null;
   created_at: string;
 }
 
@@ -28,12 +30,75 @@ export interface CallSignal {
   created_at?: string | null;
 }
 
+export interface ServerRole {
+  id: string;
+  server_id: string;
+  name: string;
+  color: string;
+  permissions: string[];
+  position: number;
+  created_at?: string | null;
+}
+
+export interface ServerBan {
+  id: string;
+  server_id: string;
+  user_id: string;
+  reason: string;
+  banned_by?: string | null;
+  created_at?: string | null;
+}
+
 export interface ServerMember {
   id: string;
   server_id: string;
   user_id: string;
+  role_id?: string | null;
+  muted_until?: string | null;
+  nickname?: string;
   joined_at?: string | null;
 }
+
+export interface ServerEmoji {
+  id: string;
+  server_id: string;
+  name: string;
+  url: string;
+  created_at?: string | null;
+}
+
+export interface UserNote {
+  id: string;
+  user_id: string;
+  target_id: string;
+  note: string;
+  created_at?: string | null;
+}
+
+export interface UserBlock {
+  id: string;
+  blocker_id: string;
+  blocked_id: string;
+  created_at?: string | null;
+}
+
+export interface SavedItem {
+  id: string;
+  user_id: string;
+  kind: "message" | "dm";
+  ref_id: string;
+  channel_id?: string | null;
+  dm_user_id?: string | null;
+  content: string;
+  author_name: string;
+  created_at: string;
+}
+
+export type PollData = {
+  question: string;
+  options: string[];
+  votes: Record<string, number>;
+};
 
 export interface Server {
   id: string;
@@ -41,6 +106,12 @@ export interface Server {
   short: string;
   owner_id: string;
   invite_code?: string | null;
+  banner_url?: string | null;
+  welcome_text?: string;
+  rules_text?: string;
+  invite_max_uses?: number | null;
+  invite_expires_at?: string | null;
+  invite_uses?: number;
   created_at: string;
 }
 
@@ -51,6 +122,8 @@ export interface Channel {
   type: "text" | "voice";
   topic: string;
   position: number;
+  category?: string;
+  slowmode?: number;
   created_at: string;
 }
 
@@ -64,6 +137,9 @@ export interface Message {
   image_url?: string | null;
   reactions?: ReactionsMap;
   edited: boolean;
+  pinned?: boolean;
+  poll?: PollData | null;
+  thread_root_id?: string | null;
   created_at: string;
   profiles?: Profile | null;
 }
@@ -75,5 +151,7 @@ export interface DirectMessage {
   content: string;
   image_url?: string | null;
   reactions?: ReactionsMap;
+  pinned?: boolean;
+  poll?: PollData | null;
   created_at: string;
 }
