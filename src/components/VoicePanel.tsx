@@ -59,6 +59,7 @@ export function VoiceStage({
   } = useLocalParticipant();
   const connectionState = useConnectionState();
   const [micError, setMicError] = useState<string | null>(null);
+  const [connectingTooLong, setConnectingTooLong] = useState(false);
   const [roomInfo, setRoomInfo] = useState<{
     ok: boolean;
     host?: string;
@@ -147,6 +148,18 @@ export function VoiceStage({
       clearInterval(id);
     };
   }, [roomName]);
+
+  // Зависшее подключение >12 секунд — почти всегда сеть пользователя
+  // (провайдер/роутер/антивирус блокирует wss к LiveKit или UDP).
+  useEffect(() => {
+    if (connectionState === ConnectionState.Connected) {
+      setConnectingTooLong(false);
+      return;
+    }
+    setConnectingTooLong(false);
+    const id = setTimeout(() => setConnectingTooLong(true), 12000);
+    return () => clearTimeout(id);
+  }, [connectionState]);
 
   // Видеозвонок в ЛС: камеру включаем сами один раз при входе
   const autoCameraAppliedRef = useRef(false);
@@ -258,7 +271,26 @@ export function VoiceStage({
                 </button>
               </span>
             ) : connectionState !== ConnectionState.Connected ? (
-              <>Подключение к голосовому серверу LiveKit…</>
+              connectionState === ConnectionState.Reconnecting ||
+              connectionState === ConnectionState.SignalReconnecting ? (
+                <>
+                  Соединение с голосовым сервером оборвалось, попытка
+                  переподключения… Если это повторяется — ваша сеть рвёт
+                  соединение с LiveKit (провайдер, роутер, VPN или антивирус).
+                </>
+              ) : connectingTooLong ? (
+                <>
+                  Подключение не устанавливается уже больше 12 секунд. Это
+                  почти всегда ваша сеть: провайдер/роутер/антивирус блокирует
+                  соединение с LiveKit Cloud. Попробуйте: мобильный интернет
+                  вместо Wi-Fi, выключить VPN и блокировщик рекламы, открыть
+                  сайт в обычном окне Chrome/Edge (не инкогнито), другой
+                  браузер. У собеседника при этом сервер видит только его —
+                  потому что вы до комнаты не дошли.
+                </>
+              ) : (
+                <>Подключение к голосовому серверу LiveKit…</>
+              )
             ) : participants.length <= 1 ? (
               roomInfo?.participants && roomInfo.participants.length > 1 ? (
                 <>
@@ -578,6 +610,19 @@ export function VoiceConnection({
       }}
       video={false}
       options={{ adaptiveStream: false, dynacast: false }}
+      connectOptions={{
+        autoSubscribe: true,
+        websocketTimeout: 30000,
+        peerConnectionTimeout: 30000,
+        maxRetries: 5,
+        // Принудительно через TURN-relay: обходит NAT и сети, где UDP
+        // заблокирован/режется провайдером (частая причина «у одного
+        // работает, у другого вечное Подключение…» в разных сетях).
+        rtcConfig: { iceTransportPolicy: "relay" },
+      }}
+      onError={(e) => {
+        console.error("[LiveKit] connection error", roomName, e);
+      }}
       onConnected={() => {
         console.info("[LiveKit] connected to room", roomName);
       }}
