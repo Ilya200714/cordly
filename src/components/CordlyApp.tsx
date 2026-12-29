@@ -299,10 +299,10 @@ export function CordlyApp() {
     }
   };
 
-  const startDmCall = async (withVideo = false) => {
-    if (!session?.user || !activeDmUserId) return;
-    if (activeDmUserId === session.user.id) return;
-    const otherId = activeDmUserId;
+  const startDmCall = async (withVideo = false, targetUserId?: string) => {
+    const otherId = targetUserId ?? activeDmUserId;
+    if (!session?.user || !otherId) return;
+    if (otherId === session.user.id) return;
     if (currentCallSignalRef.current) await endDmCall();
     if (incomingCall?.caller_id === otherId) {
       await supabase
@@ -335,6 +335,7 @@ export function CordlyApp() {
     setVoiceMembers([]);
     setViewVoiceStage(false);
     setMode("dm");
+    setActiveDmUserId(otherId);
     setDmCallUserId(otherId);
     setDmCallWithVideo(withVideo);
     setVoiceDeafened(false);
@@ -2135,6 +2136,17 @@ export function CordlyApp() {
                   avatarMap={Object.fromEntries(
                     profiles.map((p) => [p.id, p.avatar_url])
                   )}
+                  onOpenDm={(uid) => {
+                    setMode("dm");
+                    setActiveDmUserId(uid);
+                  }}
+                  onStartDmCall={(uid) => void startDmCall(false, uid)}
+                  onRemoveFriend={(uid) => {
+                    const rel = friendshipWith(uid);
+                    if (rel) void removeFriendship(rel.id);
+                  }}
+                  onInviteToServer={(uid) => void addFriendToServer(uid)}
+                  isFriend={(uid) => friendIds.has(uid)}
                   onLeave={() => {
                     sounds.leaveVoice();
                     setActiveVoiceChannel(null);
@@ -2148,9 +2160,9 @@ export function CordlyApp() {
             </div>
           )}
 
-          <section className={`${viewVoiceStage && activeVoiceChannel ? "hidden" : "flex"} flex-1 flex-col min-w-0`}>
+          <section className={`${viewVoiceStage && activeVoiceChannel ? "hidden" : "flex"} flex-1 flex-col min-w-0 min-h-0`}>
             {mode === "dm" && dmCallUserId && me && (
-              <div className="h-[330px] md:h-[360px] shrink-0 border-b border-white/[0.06]">
+              <div className="h-[340px] md:h-[370px] shrink-0 flex flex-col overflow-hidden border-b border-white/[0.06]">
                 <VoiceConnection
                   roomName={dmRoomName(session.user.id, dmCallUserId)}
                   displayName={me.display_name}
@@ -2171,6 +2183,15 @@ export function CordlyApp() {
                     avatarMap={Object.fromEntries(
                       profiles.map((p) => [p.id, p.avatar_url])
                     )}
+                    onOpenDm={(uid) => {
+                      setMode("dm");
+                      setActiveDmUserId(uid);
+                    }}
+                    onRemoveFriend={(uid) => {
+                      const rel = friendshipWith(uid);
+                      if (rel) void removeFriendship(rel.id);
+                    }}
+                    isFriend={(uid) => friendIds.has(uid)}
                     onLeave={() => void endDmCall()}
                   />
                 </VoiceConnection>

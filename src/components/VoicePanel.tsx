@@ -35,6 +35,12 @@ interface VoiceStageProps {
   autoCamera?: boolean;
   /** Имя комнаты — для диагностики «мы в одной комнате?» */
   roomName?: string;
+  /** Действия из меню пользователя (пробрасывает CordlyApp) */
+  onOpenDm?: (userId: string) => void;
+  onStartDmCall?: (userId: string) => void;
+  onRemoveFriend?: (userId: string) => void;
+  onInviteToServer?: (userId: string) => void;
+  isFriend?: (userId: string) => boolean;
 }
 
 // ============================================================
@@ -117,6 +123,13 @@ interface VoiceMeshContextValue {
   isScreenOn: boolean;
   micError: string | null;
   speakingByConn: Record<string, boolean>;
+  /** Локальные настройки по собеседникам: громкость 0..2, мьют, скрыть видео */
+  peerVolume: Record<string, number>;
+  mutedPeers: Record<string, boolean>;
+  hiddenVideoPeers: Record<string, boolean>;
+  setPeerVolume: (connId: string, volume: number) => void;
+  setPeerMuted: (connId: string, muted: boolean) => void;
+  setHiddenVideo: (connId: string, hidden: boolean) => void;
   setMicEnabled: (on: boolean) => Promise<void>;
   toggleCamera: () => Promise<void>;
   toggleScreen: () => Promise<void>;
@@ -142,10 +155,20 @@ export function VoiceStage({
   dmCall = false,
   autoCamera = false,
   roomName,
+  onOpenDm,
+  onStartDmCall,
+  onRemoveFriend,
+  onInviteToServer,
+  isFriend,
 }: VoiceStageProps) {
   const mesh = useContext(VoiceMeshContext);
   const containerRef = useRef<HTMLDivElement>(null);
   const autoCameraAppliedRef = useRef(false);
+  const [userMenu, setUserMenu] = useState<{
+    connId: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   const localCamStream = useMemo(
     () => (mesh?.localCamTrack ? new MediaStream([mesh.localCamTrack]) : null),
@@ -218,15 +241,18 @@ export function VoiceStage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoCamera, mesh?.ready, mesh?.isCamOn]);
 
-  // Дефен глушит входящий звук на уровне <audio> элементов
+  // Дефен + персональная громкость/мьют каждого собеседника
   useEffect(() => {
+    if (!mesh) return;
     containerRef.current
-      ?.querySelectorAll("audio")
+      ?.querySelectorAll<HTMLAudioElement>("audio[data-conn]")
       .forEach((el) => {
-        el.muted = deafened;
-        if (!deafened) el.volume = 1;
+        const cid = el.dataset.conn || "";
+        const muted = deafened || !!mesh.mutedPeers[cid];
+        el.muted = muted;
+        el.volume = muted ? 0 : (mesh.peerVolume[cid] ?? 1);
       });
-  }, [deafened, mesh?.peers]);
+  }, [deafened, mesh?.peers, mesh?.peerVolume, mesh?.mutedPeers]);
 
   // Участники наружу (для сайдбара в серверном режиме)
   const membersKey = participants
@@ -244,6 +270,20 @@ export function VoiceStage({
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [membersKey]);
+
+  const openUserMenuAt = (clientX: number, clientY: number, connId: string) => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const x = Math.min(
+      Math.max(8, clientX - rect.left),
+      Math.max(8, rect.width - 296)
+    );
+    const y = Math.min(
+      Math.max(8, clientY - rect.top),
+      Math.max(8, rect.height - 340)
+    );
+    setUserMenu({ connId, x, y });
+  };
 
   if (!mesh) {
     return (
@@ -277,6 +317,10 @@ export function VoiceStage({
     void mesh.toggleScreen();
   };
 
+  const menuPeer = userMenu
+    ? mesh.peers.find((p) => p.connId === userMenu.connId)
+    : undefined;
+
   const gridCols =
     participants.length <= 1
       ? "grid-cols-1 max-w-2xl"
@@ -289,7 +333,7 @@ export function VoiceStage({
   return (
     <div
       ref={containerRef}
-      className="flex-1 flex flex-col bg-[#0b0c10] relative overflow-hidden"
+      className="flex-1 flex flex-col min-h-0 bg-[#0b0c10] relative overflow-hidden"
     >
       {(mesh.micError ||
         !mesh.ready ||
@@ -331,7 +375,7 @@ export function VoiceStage({
       )}
 
       <div
-        className={`flex-1 flex items-center justify-center overflow-y-auto ${
+        className={`flex-1 min-h-0 flex items-center justify-center overflow-y-auto ${
           dmCall ? "p-4" : "p-6"
         }`}
       >
@@ -374,9 +418,16 @@ export function VoiceStage({
             const initial = (p.name || "?")[0].toUpperCase();
             const avatarUrl = avatarMap?.[p.userId] ?? null;
             const speaking = !deafened && p.speaking;
+            const hideVideo = !p.isLocal && !!mesh.hiddenVideoPeers[p.connId];
             return (
               <div
                 key={p.connId}
+                onContextMenu={(e) => {
+                  if (!p.isLocal) {
+                    e.preventDefault();
+                    openUserMenuAt(e.clientX, e.clientY, p.connId);
+                  }
+                }}
                 className={`relative overflow-hidden flex items-center justify-center transition-all ${
                   dmCall
                     ? `h-44 md:h-52 rounded-2xl border-2 bg-black ${
@@ -394,13 +445,14 @@ export function VoiceStage({
                 {!p.isLocal && p.stream && (
                   <audio
                     autoPlay
+                    data-conn={p.connId}
                     className="hidden"
                     ref={(el) => {
                       if (el && el.srcObject !== p.stream) el.srcObject = p.stream;
                     }}
                   />
                 )}
-                {videoTrack ? (
+                {videoTrack && !hideVideo ? (
                   <>
                     <video
                       autoPlay
@@ -457,12 +509,166 @@ export function VoiceStage({
                       🔕
                     </span>
                   )}
+                  {!p.isLocal && (
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openUserMenuAt(e.clientX, e.clientY, p.connId);
+                      }}
+                      onContextMenu={(e) => e.preventDefault()}
+                      title="Настройки пользователя"
+                      className="ml-1 px-1.5 rounded-md hover:bg-white/15 text-zinc-200 leading-none"
+                    >
+                      ⋯
+                    </button>
+                  )}
                 </div>
               </div>
             );
           })}
         </div>
       </div>
+
+      {userMenu && menuPeer && (
+        <>
+          <div
+            className="absolute inset-0 z-40"
+            onClick={() => setUserMenu(null)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setUserMenu(null);
+            }}
+          />
+          <div
+            className="absolute z-50 w-72 max-w-[92%] rounded-xl bg-[#111214] border border-white/10 shadow-2xl p-2 text-sm text-zinc-200"
+            style={{ left: userMenu.x, top: userMenu.y }}
+          >
+            <div className="flex items-center gap-2.5 px-2 py-1.5">
+              <div className="w-8 h-8 rounded-full bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center text-xs font-bold text-white overflow-hidden shrink-0">
+                {avatarMap?.[menuPeer.userId] ? (
+                  <img
+                    src={avatarMap[menuPeer.userId] || ""}
+                    alt=""
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  (menuPeer.name || "?")[0].toUpperCase()
+                )}
+              </div>
+              <div className="font-semibold text-white truncate flex-1 min-w-0">
+                {menuPeer.name}
+              </div>
+              <div className="text-xs text-zinc-400 shrink-0">
+                {Math.round((mesh.peerVolume[menuPeer.connId] ?? 1) * 100)}%
+              </div>
+            </div>
+
+            {onOpenDm && (
+              <button
+                onClick={() => {
+                  setUserMenu(null);
+                  onOpenDm(menuPeer.userId);
+                }}
+                className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-white/[0.07]"
+              >
+                Написать сообщение
+              </button>
+            )}
+            {!dmCall && onStartDmCall && (
+              <button
+                onClick={() => {
+                  setUserMenu(null);
+                  onStartDmCall(menuPeer.userId);
+                }}
+                className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-white/[0.07]"
+              >
+                Начать звонок
+              </button>
+            )}
+
+            <div className="px-2 pt-2 pb-1">
+              <div className="text-xs font-semibold text-zinc-300 mb-1">
+                Громкость пользователя
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={200}
+                step={1}
+                value={Math.round((mesh.peerVolume[menuPeer.connId] ?? 1) * 100)}
+                onChange={(e) =>
+                  mesh.setPeerVolume(menuPeer.connId, Number(e.target.value) / 100)
+                }
+                className="w-full accent-indigo-500"
+              />
+            </div>
+
+            <button
+              onClick={() =>
+                mesh.setPeerMuted(
+                  menuPeer.connId,
+                  !mesh.mutedPeers[menuPeer.connId]
+                )
+              }
+              className="w-full flex items-center px-2 py-1.5 rounded-lg hover:bg-white/[0.07]"
+            >
+              <span className="flex-1 text-left">Заглушить</span>
+              <span
+                className={`w-4 h-4 rounded border flex items-center justify-center text-[10px] leading-none ${
+                  mesh.mutedPeers[menuPeer.connId]
+                    ? "bg-indigo-500 border-indigo-400 text-white"
+                    : "border-zinc-500 text-transparent"
+                }`}
+              >
+                ✓
+              </span>
+            </button>
+            <button
+              onClick={() =>
+                mesh.setHiddenVideo(
+                  menuPeer.connId,
+                  !mesh.hiddenVideoPeers[menuPeer.connId]
+                )
+              }
+              className="w-full flex items-center px-2 py-1.5 rounded-lg hover:bg-white/[0.07]"
+            >
+              <span className="flex-1 text-left">Отключить видео</span>
+              <span
+                className={`w-4 h-4 rounded border flex items-center justify-center text-[10px] leading-none ${
+                  mesh.hiddenVideoPeers[menuPeer.connId]
+                    ? "bg-indigo-500 border-indigo-400 text-white"
+                    : "border-zinc-500 text-transparent"
+                }`}
+              >
+                ✓
+              </span>
+            </button>
+
+            {!dmCall && onInviteToServer && isFriend?.(menuPeer.userId) && (
+              <button
+                onClick={() => {
+                  setUserMenu(null);
+                  onInviteToServer(menuPeer.userId);
+                }}
+                className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-white/[0.07]"
+              >
+                Пригласить на сервер
+              </button>
+            )}
+            {onRemoveFriend && isFriend?.(menuPeer.userId) && (
+              <button
+                onClick={() => {
+                  setUserMenu(null);
+                  onRemoveFriend(menuPeer.userId);
+                }}
+                className="w-full text-left px-2 py-1.5 rounded-lg text-rose-300 hover:bg-rose-500/15"
+              >
+                Удалить из друзей
+              </button>
+            )}
+          </div>
+        </>
+      )}
 
       <div className={`shrink-0 flex justify-center px-4 ${dmCall ? "pb-4" : "pb-6"}`}>
         <div className="flex items-center gap-2 bg-[#1c1d24]/95 backdrop-blur-xl border border-white/10 rounded-2xl px-3 py-2 shadow-2xl">
@@ -573,6 +779,19 @@ export function VoiceConnection({
   const [isScreenOn, setIsScreenOn] = useState(false);
   const [micError, setMicError] = useState<string | null>(null);
   const [speakingByConn, setSpeakingByConn] = useState<Record<string, boolean>>({});
+  const [peerVolumeMap, setPeerVolumeMap] = useState<Record<string, number>>({});
+  const [mutedPeersMap, setMutedPeersMap] = useState<Record<string, boolean>>({});
+  const [hiddenVideoMap, setHiddenVideoMap] = useState<Record<string, boolean>>({});
+
+  const setPeerVolume = useCallback((connId: string, volume: number) => {
+    setPeerVolumeMap((prev) => ({ ...prev, [connId]: volume }));
+  }, []);
+  const setPeerMuted = useCallback((connId: string, muted: boolean) => {
+    setMutedPeersMap((prev) => ({ ...prev, [connId]: muted }));
+  }, []);
+  const setHiddenVideo = useCallback((connId: string, hidden: boolean) => {
+    setHiddenVideoMap((prev) => ({ ...prev, [connId]: hidden }));
+  }, []);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserCacheRef = useRef(new WeakMap<MediaStreamTrack, AnalyserNode>());
@@ -1140,6 +1359,12 @@ export function VoiceConnection({
     isScreenOn,
     micError,
     speakingByConn,
+    peerVolume: peerVolumeMap,
+    mutedPeers: mutedPeersMap,
+    hiddenVideoPeers: hiddenVideoMap,
+    setPeerVolume,
+    setPeerMuted,
+    setHiddenVideo,
     setMicEnabled,
     toggleCamera,
     toggleScreen,
