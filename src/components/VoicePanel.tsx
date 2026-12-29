@@ -75,6 +75,11 @@ const ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.services.mozilla.com" },
   { urls: "stun:openrelay.metered.ca:3478" },
   {
+    urls: "turn:openrelay.metered.ca:3478",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
     urls: "turn:openrelay.metered.ca:80",
     username: "openrelayproject",
     credential: "openrelayproject",
@@ -123,6 +128,7 @@ interface PeerRuntime extends MeshPeer {
   sbTrackId?: string;
   pendingCandidates: RTCIceCandidateInit[];
   restartAttempts: number;
+  everConnected?: boolean;
   disconnectTimer?: ReturnType<typeof setTimeout>;
 }
 
@@ -177,7 +183,7 @@ interface VoiceMeshContextValue {
   /** Качество связи по собеседникам (RTT/потери) + состояние соединения */
   peerStats: Record<
     string,
-    { rttMs: number; packetLoss: number; jitterMs: number; state: string }
+    { rttMs: number; packetLoss: number; jitterMs: number; state: string; ice?: string; pair?: string }
   >;
   anyPeerConnected: boolean;
 }
@@ -691,7 +697,7 @@ export function VoiceStage({
             .filter((pp) => !pp.isLocal)
             .map(
               (pp) =>
-                `${pp.name}: ${mesh.peerStats[pp.connId]?.state ?? "?"} ауд=${pp.stream?.getAudioTracks().length ?? 0} доска=${pp.sbStream?.getAudioTracks().length ?? 0}`
+                `${pp.name}: ${mesh.peerStats[pp.connId]?.state ?? "?"}/${mesh.peerStats[pp.connId]?.ice ?? "?"} ${mesh.peerStats[pp.connId]?.pair ?? "-"} ауд=${pp.stream?.getAudioTracks().length ?? 0} доска=${pp.sbStream?.getAudioTracks().length ?? 0}`
             )
             .join(" · ") || "нет собеседников"}
         </div>
@@ -1513,7 +1519,7 @@ export function VoiceConnection({
   const [peerStats, setPeerStats] = useState<
     Record<
       string,
-      { rttMs: number; packetLoss: number; jitterMs: number; state: string }
+      { rttMs: number; packetLoss: number; jitterMs: number; state: string; ice?: string; pair?: string }
     >
   >({});
   const [anyPeerConnected, setAnyPeerConnected] = useState(false);
@@ -1899,6 +1905,21 @@ export function VoiceConnection({
         }
       };
 
+      pc.oniceconnectionstatechange = () => {
+        const ice = pc.iceConnectionState;
+        setPeerStats((prev) => ({
+          ...prev,
+          [remoteConnId]: {
+            rttMs: prev[remoteConnId]?.rttMs ?? 0,
+            packetLoss: prev[remoteConnId]?.packetLoss ?? 0,
+            jitterMs: prev[remoteConnId]?.jitterMs ?? 0,
+            state: prev[remoteConnId]?.state ?? pc.connectionState,
+            ice,
+            pair: prev[remoteConnId]?.pair,
+          },
+        }));
+      };
+
       pc.onconnectionstatechange = () => {
         const state = pc.connectionState;
         setPeerStats((prev) => ({
@@ -1908,9 +1929,12 @@ export function VoiceConnection({
             packetLoss: prev[remoteConnId]?.packetLoss ?? 0,
             jitterMs: prev[remoteConnId]?.jitterMs ?? 0,
             state,
+            ice: prev[remoteConnId]?.ice,
+            pair: prev[remoteConnId]?.pair,
           },
         }));
         if (state === "connected") {
+          peer.everConnected = true;
           peer.restartAttempts = 0;
           if (peer.disconnectTimer) {
             clearTimeout(peer.disconnectTimer);
@@ -1950,8 +1974,13 @@ export function VoiceConnection({
             void initiateOfferRef.current(peer, true);
           }, delayMs);
         };
-        if (state === "disconnected") scheduleRestart(4000);
-        if (state === "failed") scheduleRestart(1200);
+        // Во время ПЕРВОГО подключения рестарты лишь меняют ICE-ufrag и мешают
+        // кандидатам встречаться: "disconnected" до первого connected игнорируем.
+        // Дальше — только после успешного соединения или при FAILED, с бэкоффом.
+        if (state === "disconnected" && peer.everConnected)
+          scheduleRestart(4000 + peer.restartAttempts * 2000);
+        if (state === "failed")
+          scheduleRestart(3000 + peer.restartAttempts * 3000);
       };
 
       peersRef.current.set(remoteConnId, peer);
@@ -2158,8 +2187,10 @@ export function VoiceConnection({
       peersFromPresence().forEach((remote) => {
         if (!peersRef.current.has(remote.connId)) {
           const peer = createPeer(remote.connId, remote.userId, remote.name);
-          // Кто зашёл позже — тот и предлагает соединение (без дуэли офферов)
-          if (remote.joinedAt && remote.joinedAt < joinedAtRef.current) {
+          // Предлагает всегда один и тот же — у кого connId меньше.
+          // (Раньше сравнивали joinedAt — время загрузки приложения: если
+          // зашедший позже открыл приложение раньше, оффер не слал никто.)
+          if (connIdRef.current < remote.connId) {
             void initiateOffer(peer);
           }
         }
@@ -2207,11 +2238,12 @@ export function VoiceConnection({
     channel.on("presence", { event: "join" }, ({ key, newPresences }) => {
       if (key === connId) return;
       const first = (newPresences as unknown as Array<Record<string, unknown>>)?.[0];
-      createPeer(
+      const peer = createPeer(
         key,
         String(first?.userId ?? key),
         String(first?.name ?? key)
       );
+      if (connId < key) void initiateOffer(peer);
     });
     channel.on("presence", { event: "leave" }, ({ key }) => {
       if (key !== connId) closePeer(key);
@@ -2546,6 +2578,23 @@ export function VoiceConnection({
     return () => clearInterval(id);
   }, []);
 
+  // Страховка: если соединение висит в "new" (оффер не ушёл по гонкам событий),
+  // назначенный предлагающий стартует его сам
+  useEffect(() => {
+    const id = setInterval(() => {
+      peersRef.current.forEach((peer) => {
+        if (
+          peer.pc.connectionState === "new" &&
+          connIdRef.current < peer.connId &&
+          !peer.makingOffer
+        ) {
+          void initiateOfferRef.current(peer);
+        }
+      });
+    }, 3000);
+    return () => clearInterval(id);
+  }, []);
+
   // Статистика связи каждые 2 секунды (RTT/потери/джиттер) для индикатора качества
   useEffect(() => {
     const id = setInterval(async () => {
@@ -2557,6 +2606,12 @@ export function VoiceConnection({
           let rttMs = peerStats[peer.connId]?.rttMs ?? 0;
           let packetLoss = peerStats[peer.connId]?.packetLoss ?? 0;
           let jitterMs = peerStats[peer.connId]?.jitterMs ?? 0;
+          let pair = peerStats[peer.connId]?.pair;
+          const candById: Record<string, { candidateType?: string }> = {};
+          report.forEach((s) => {
+            if (s.type === "local-candidate" || s.type === "remote-candidate")
+              candById[s.id] = s as { candidateType?: string };
+          });
           report.forEach((s) => {
             if (s.type === "remote-inbound-rtp") {
               if (typeof s.roundTripTime === "number")
@@ -2567,11 +2622,18 @@ export function VoiceConnection({
             }
             if (
               s.type === "candidate-pair" &&
-              (s.nominated || s.state === "succeeded") &&
-              !rttMs &&
-              typeof s.currentRoundTripTime === "number"
+              (s.nominated || s.state === "succeeded")
             ) {
-              rttMs = s.currentRoundTripTime * 1000;
+              const lc = candById[s.localCandidateId as string];
+              const rc = candById[s.remoteCandidateId as string];
+              const pp2 = `${lc?.candidateType ?? "?"}-${rc?.candidateType ?? "?"}`;
+              if (s.nominated || !pair || pair.includes("?")) pair = pp2;
+              if (
+                !rttMs &&
+                typeof s.currentRoundTripTime === "number"
+              ) {
+                rttMs = s.currentRoundTripTime * 1000;
+              }
             }
           });
           setPeerStats((prev) => ({
@@ -2581,6 +2643,8 @@ export function VoiceConnection({
               packetLoss,
               jitterMs,
               state: peer.pc.connectionState,
+              ice: peer.pc.iceConnectionState,
+              pair,
             },
           }));
         } catch {}
