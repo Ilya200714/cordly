@@ -184,7 +184,7 @@ interface VoiceMeshContextValue {
   /** Качество связи по собеседникам (RTT/потери) + состояние соединения */
   peerStats: Record<
     string,
-    { rttMs: number; packetLoss: number; jitterMs: number; state: string; ice?: string; pair?: string }
+    { rttMs: number; packetLoss: number; jitterMs: number; state: string; ice?: string; pair?: string; loc?: string; rem?: string }
   >;
   anyPeerConnected: boolean;
 }
@@ -698,7 +698,7 @@ export function VoiceStage({
             .filter((pp) => !pp.isLocal)
             .map(
               (pp) =>
-                `${pp.name}: ${mesh.peerStats[pp.connId]?.state ?? "?"}/${mesh.peerStats[pp.connId]?.ice ?? "?"} ${mesh.peerStats[pp.connId]?.pair ?? "-"} ауд=${pp.stream?.getAudioTracks().length ?? 0} доска=${pp.sbStream?.getAudioTracks().length ?? 0}`
+                `${pp.name}: ${mesh.peerStats[pp.connId]?.state ?? "?"}/${mesh.peerStats[pp.connId]?.ice ?? "?"} ${mesh.peerStats[pp.connId]?.pair ?? "-"} лок=${mesh.peerStats[pp.connId]?.loc ?? "-"} пришл=${mesh.peerStats[pp.connId]?.rem ?? "-"} ауд=${pp.stream?.getAudioTracks().length ?? 0} доска=${pp.sbStream?.getAudioTracks().length ?? 0}`
             )
             .join(" · ") || "нет собеседников"}
         </div>
@@ -1520,7 +1520,7 @@ export function VoiceConnection({
   const [peerStats, setPeerStats] = useState<
     Record<
       string,
-      { rttMs: number; packetLoss: number; jitterMs: number; state: string; ice?: string; pair?: string }
+      { rttMs: number; packetLoss: number; jitterMs: number; state: string; ice?: string; pair?: string; loc?: string; rem?: string }
     >
   >({});
   const [anyPeerConnected, setAnyPeerConnected] = useState(false);
@@ -1917,6 +1917,8 @@ export function VoiceConnection({
             state: prev[remoteConnId]?.state ?? pc.connectionState,
             ice,
             pair: prev[remoteConnId]?.pair,
+            loc: prev[remoteConnId]?.loc,
+            rem: prev[remoteConnId]?.rem,
           },
         }));
       };
@@ -1932,6 +1934,8 @@ export function VoiceConnection({
             state,
             ice: prev[remoteConnId]?.ice,
             pair: prev[remoteConnId]?.pair,
+            loc: prev[remoteConnId]?.loc,
+            rem: prev[remoteConnId]?.rem,
           },
         }));
         if (state === "connected") {
@@ -2012,7 +2016,7 @@ export function VoiceConnection({
         }
       };
       pc.addEventListener("icegatheringstatechange", onCh);
-      setTimeout(resolve, 3000);
+      setTimeout(resolve, 8000);
     });
   }, []);
 
@@ -2657,10 +2661,24 @@ export function VoiceConnection({
           let jitterMs = peerStats[peer.connId]?.jitterMs ?? 0;
           let pair = peerStats[peer.connId]?.pair;
           const candById: Record<string, { candidateType?: string }> = {};
+          const tally = { lh: 0, ls: 0, lr: 0, rh: 0, rs: 0, rr: 0 };
           report.forEach((s) => {
-            if (s.type === "local-candidate" || s.type === "remote-candidate")
+            if (s.type === "local-candidate" || s.type === "remote-candidate") {
               candById[s.id] = s as { candidateType?: string };
+              const ct = (s as { candidateType?: string }).candidateType ?? "";
+              if (s.type === "local-candidate") {
+                if (ct === "host") tally.lh++;
+                else if (ct === "srflx") tally.ls++;
+                else if (ct === "relay") tally.lr++;
+              } else {
+                if (ct === "host") tally.rh++;
+                else if (ct === "srflx") tally.rs++;
+                else if (ct === "relay") tally.rr++;
+              }
+            }
           });
+          const locStr = `h${tally.lh}s${tally.ls}r${tally.lr}`;
+          const remStr = `h${tally.rh}s${tally.rs}r${tally.rr}`;
           report.forEach((s) => {
             if (s.type === "remote-inbound-rtp") {
               if (typeof s.roundTripTime === "number")
@@ -2694,6 +2712,8 @@ export function VoiceConnection({
               state: peer.pc.connectionState,
               ice: peer.pc.iceConnectionState,
               pair,
+              loc: locStr,
+              rem: remStr,
             },
           }));
         } catch {}
