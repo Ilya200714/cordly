@@ -151,6 +151,7 @@ interface PeerRuntime extends MeshPeer {
   everConnected?: boolean;
   answeredInitial?: boolean;
   needsRenegotiation?: boolean;
+  camTrackId?: string;
   disconnectTimer?: ReturnType<typeof setTimeout>;
 }
 
@@ -205,7 +206,7 @@ interface VoiceMeshContextValue {
   /** Качество связи по собеседникам (RTT/потери) + состояние соединения */
   peerStats: Record<
     string,
-    { rttMs: number; packetLoss: number; jitterMs: number; state: string; ice?: string; pair?: string; loc?: string; rem?: string; relayIp?: string }
+    { rttMs: number; packetLoss: number; jitterMs: number; state: string; ice?: string; pair?: string; loc?: string; rem?: string; relayIp?: string; scr?: string }
   >;
   anyPeerConnected: boolean;
 }
@@ -719,7 +720,7 @@ export function VoiceStage({
             .filter((pp) => !pp.isLocal)
             .map(
               (pp) =>
-                `${pp.name}: ${mesh.peerStats[pp.connId]?.state ?? "?"}/${mesh.peerStats[pp.connId]?.ice ?? "?"} ${mesh.peerStats[pp.connId]?.pair ?? "-"} лок=${mesh.peerStats[pp.connId]?.loc ?? "-"} пришл=${mesh.peerStats[pp.connId]?.rem ?? "-"} relayIp=${mesh.peerStats[pp.connId]?.relayIp ?? "-"} ауд=${pp.stream?.getAudioTracks().length ?? 0} доска=${pp.sbStream?.getAudioTracks().length ?? 0}`
+                `${pp.name}: ${mesh.peerStats[pp.connId]?.state ?? "?"}/${mesh.peerStats[pp.connId]?.ice ?? "?"} ${mesh.peerStats[pp.connId]?.pair ?? "-"} лок=${mesh.peerStats[pp.connId]?.loc ?? "-"} пришл=${mesh.peerStats[pp.connId]?.rem ?? "-"} relayIp=${mesh.peerStats[pp.connId]?.relayIp ?? "-"} ${mesh.peerStats[pp.connId]?.scr ? mesh.peerStats[pp.connId]!.scr + " " : ""}ауд=${pp.stream?.getAudioTracks().length ?? 0} доска=${pp.sbStream?.getAudioTracks().length ?? 0}`
             )
             .join(" · ") || "нет собеседников"}
         </div>
@@ -1537,6 +1538,12 @@ export function VoiceConnection({
   const camTrackRef = useRef<MediaStreamTrack | null>(null);
   const screenTrackRef = useRef<MediaStreamTrack | null>(null);
   const screenQualityRef = useRef<ScreenQuality>("1080");
+  const adaptRef = useRef<
+    Map<
+      string,
+      { maxBitrate: number; maxFramerate: number; scale: number; lastChange: number }
+    >
+  >(new Map());
   const screenAudioTrackRef = useRef<MediaStreamTrack | null>(null);
   const sbDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const sbTrackRef = useRef<MediaStreamTrack | null>(null);
@@ -1555,7 +1562,7 @@ export function VoiceConnection({
   const [peerStats, setPeerStats] = useState<
     Record<
       string,
-      { rttMs: number; packetLoss: number; jitterMs: number; state: string; ice?: string; pair?: string; loc?: string; rem?: string; relayIp?: string }
+      { rttMs: number; packetLoss: number; jitterMs: number; state: string; ice?: string; pair?: string; loc?: string; rem?: string; relayIp?: string; scr?: string }
     >
   >({});
   const [anyPeerConnected, setAnyPeerConnected] = useState(false);
@@ -1823,14 +1830,23 @@ export function VoiceConnection({
     };
     if (screenTrackRef.current) {
       const q = screenQualityRef.current;
+      const ad = adaptRef.current.get(peer.connId);
       tuneSender(peer.senders.screen, {
-        maxBitrate: q === "720" ? 1200000 : q === "fps" ? 4000000 : 2500000,
-        maxFramerate: q === "fps" ? 60 : 30,
+        maxBitrate:
+          ad?.maxBitrate ??
+          (q === "720" ? 800000 : q === "fps" ? 2500000 : 1500000),
+        maxFramerate: ad?.maxFramerate ?? (q === "fps" ? 60 : 30),
+        scaleResolutionDownBy: ad?.scale ?? 1,
       });
     }
     if (camTrackRef.current)
-      tuneSender(peer.senders.cam, { maxBitrate: 2500000 });
-    tuneSender(peer.senders.mic, { priority: "high" });
+      tuneSender(peer.senders.cam, { maxBitrate: 1500000 });
+    if (micTrackRef.current)
+      tuneSender(peer.senders.mic, { priority: "high", maxBitrate: 48000 });
+    if (screenAudioTrackRef.current)
+      tuneSender(peer.senders.screenAudio, { maxBitrate: 128000 });
+    if (sbTrackRef.current)
+      tuneSender(peer.senders.sb, { maxBitrate: 128000 });
   }, []);
 
   const syncAllSenders = useCallback(() => {
@@ -1896,7 +1912,7 @@ export function VoiceConnection({
           const isScreenVid =
             t.kind === "video" &&
             ((!!peer.screenTrackId && t.id === peer.screenTrackId) ||
-              (peer.screenActive && peer.stream.getVideoTracks().length > 0));
+              (peer.screenActive && t.id !== peer.camTrackId));
           if (isScreenVid) {
             if (!peer.screenStream.getTracks().includes(t)) {
               peer.screenStream.addTrack(t);
@@ -1918,6 +1934,7 @@ export function VoiceConnection({
             }
           } else if (!peer.stream.getTracks().includes(t)) {
             peer.stream.addTrack(t);
+            if (t.kind === "video") peer.camTrackId = t.id;
           }
         };
         attach(track);
@@ -1990,6 +2007,7 @@ export function VoiceConnection({
             loc: prev[remoteConnId]?.loc,
             rem: prev[remoteConnId]?.rem,
             relayIp: prev[remoteConnId]?.relayIp,
+            scr: prev[remoteConnId]?.scr,
           },
         }));
       };
@@ -2008,6 +2026,7 @@ export function VoiceConnection({
             loc: prev[remoteConnId]?.loc,
             rem: prev[remoteConnId]?.rem,
             relayIp: prev[remoteConnId]?.relayIp,
+            scr: prev[remoteConnId]?.scr,
           },
         }));
         if (state === "connected") {
@@ -2053,7 +2072,7 @@ export function VoiceConnection({
         };
         if (state === "disconnected")
           scheduleRestart(
-            peer.everConnected ? 4000 + peer.restartAttempts * 2000 : 8000
+            peer.everConnected ? 2500 + peer.restartAttempts * 2000 : 8000
           );
         if (state === "failed")
           scheduleRestart(3000 + peer.restartAttempts * 3000);
@@ -2133,6 +2152,20 @@ export function VoiceConnection({
           peer.screenActive = !!payload.active;
           peer.screenTrackId = payload.trackId;
           peer.screenAudioTrackId = payload.audioTrackId;
+          if (!payload.active) {
+            // Если видео камеры ошибочно попало в screenStream — вернуть
+            peer.screenStream
+              .getVideoTracks()
+              .slice()
+              .forEach((vt) => {
+                if (vt.id !== payload.trackId) {
+                  peer.screenStream.removeTrack(vt);
+                  if (!peer.stream.getTracks().includes(vt))
+                    peer.stream.addTrack(vt);
+                  peer.camTrackId = vt.id;
+                }
+              });
+          }
           if (payload.active && payload.trackId) {
             const track = peer.stream
               .getTracks()
@@ -2484,6 +2517,7 @@ export function VoiceConnection({
         screenAudioTrackRef.current = null;
         setLocalScreenTrack(null);
         setIsScreenOn(false);
+        adaptRef.current.clear();
         syncAllSenders();
         updatePresenceIds();
         broadcast({
@@ -2523,6 +2557,10 @@ export function VoiceConnection({
           });
         }
         const track = stream.getVideoTracks()[0];
+        try {
+          (track as MediaStreamTrack & { contentHint?: string }).contentHint =
+            "detail";
+        } catch {}
         const audioTrack = stream.getAudioTracks()[0] ?? null;
         screenTrackRef.current = track;
         screenAudioTrackRef.current = audioTrack;
@@ -2657,6 +2695,98 @@ export function VoiceConnection({
     return () => clearInterval(id);
   }, []);
 
+  // Адаптация демки под реальный канал: каждые 2с читаем availableOutgoingBitrate
+  // из RTCP/TWCC и режем битрейт/FPS/разрешение экрана (вниз быстро, вверх медленно).
+  // На слабом инете демка плавно упрощается вместо того, чтобы вешать звонок.
+  useEffect(() => {
+    const id = setInterval(async () => {
+      const peers = Array.from(peersRef.current.values());
+      for (const peer of peers) {
+        const sender = peer.senders.screen;
+        if (!sender || !screenTrackRef.current) continue;
+        try {
+          const report = await peer.pc.getStats();
+          let avail: number | undefined;
+          report.forEach((s) => {
+            const st = s as unknown as {
+              type?: string;
+              availableOutgoingBitrate?: number;
+            };
+            if (
+              st.type === "remote-inbound-rtp" &&
+              typeof st.availableOutgoingBitrate === "number"
+            )
+              avail = st.availableOutgoingBitrate;
+          });
+          const q = screenQualityRef.current;
+          const presetCap =
+            q === "720" ? 800000 : q === "fps" ? 2500000 : 1500000;
+          const presetFps = q === "fps" ? 60 : 30;
+          const cur = adaptRef.current.get(peer.connId) ?? {
+            maxBitrate: presetCap,
+            maxFramerate: presetFps,
+            scale: 1,
+            lastChange: 0,
+          };
+          let targetBitrate = cur.maxBitrate;
+          if (avail && avail > 0) {
+            const budget = Math.min(
+              presetCap,
+              Math.max(300000, Math.floor(avail * 0.8))
+            );
+            targetBitrate =
+              budget < cur.maxBitrate
+                ? Math.max(budget, Math.floor(cur.maxBitrate * 0.6))
+                : Math.min(
+                    budget,
+                    Math.floor(cur.maxBitrate * 1.2) + 50000
+                  );
+          }
+          let targetFps = presetFps;
+          if (targetBitrate < 450000) targetFps = 10;
+          else if (targetBitrate < 700000) targetFps = 15;
+          else if (targetBitrate < 1000000 && presetFps > 20) targetFps = 20;
+          const targetScale =
+            targetBitrate < 600000 ? 2 : targetBitrate < 900000 ? 1.5 : 1;
+          const nowTs = Date.now();
+          const changed =
+            targetBitrate !== cur.maxBitrate ||
+            targetFps !== cur.maxFramerate ||
+            targetScale !== cur.scale;
+          adaptRef.current.set(peer.connId, {
+            maxBitrate: targetBitrate,
+            maxFramerate: targetFps,
+            scale: targetScale,
+            lastChange: changed ? nowTs : cur.lastChange,
+          });
+          if (changed && nowTs - cur.lastChange >= 3000) {
+            const params = sender.getParameters();
+            const enc = params.encodings?.[0] ?? {};
+            params.encodings = [
+              {
+                ...enc,
+                maxBitrate: targetBitrate,
+                maxFramerate: targetFps,
+                scaleResolutionDownBy: targetScale,
+              },
+            ];
+            await sender.setParameters(params).catch(() => {});
+          }
+          const scrTxt = `экран=${Math.round(targetBitrate / 1000)}k/${targetFps}fps${targetScale > 1 ? `/x${targetScale}` : ""}`;
+          setPeerStats((prev) =>
+            prev[peer.connId]
+              ? {
+                  ...prev,
+                  [peer.connId]: { ...prev[peer.connId], scr: scrTxt },
+                }
+              : prev
+          );
+        } catch {}
+      }
+    }, 2000);
+    return () => clearInterval(id);
+  }, []);
+
   // Страховка: если соединение висит в "new" (оффер не ушёл по гонкам событий),
   // назначенный предлагающий стартует его сам
   useEffect(() => {
@@ -2783,6 +2913,7 @@ export function VoiceConnection({
               loc: locStr,
               rem: remStr,
               relayIp,
+              scr: prev[peer.connId]?.scr,
             },
           }));
         } catch {}
