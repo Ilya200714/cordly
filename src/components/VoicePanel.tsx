@@ -149,6 +149,8 @@ interface PeerRuntime extends MeshPeer {
   pendingCandidates: RTCIceCandidateInit[];
   restartAttempts: number;
   everConnected?: boolean;
+  answeredInitial?: boolean;
+  needsRenegotiation?: boolean;
   disconnectTimer?: ReturnType<typeof setTimeout>;
 }
 
@@ -203,7 +205,7 @@ interface VoiceMeshContextValue {
   /** Качество связи по собеседникам (RTT/потери) + состояние соединения */
   peerStats: Record<
     string,
-    { rttMs: number; packetLoss: number; jitterMs: number; state: string; ice?: string; pair?: string; loc?: string; rem?: string }
+    { rttMs: number; packetLoss: number; jitterMs: number; state: string; ice?: string; pair?: string; loc?: string; rem?: string; relayIp?: string }
   >;
   anyPeerConnected: boolean;
 }
@@ -717,7 +719,7 @@ export function VoiceStage({
             .filter((pp) => !pp.isLocal)
             .map(
               (pp) =>
-                `${pp.name}: ${mesh.peerStats[pp.connId]?.state ?? "?"}/${mesh.peerStats[pp.connId]?.ice ?? "?"} ${mesh.peerStats[pp.connId]?.pair ?? "-"} лок=${mesh.peerStats[pp.connId]?.loc ?? "-"} пришл=${mesh.peerStats[pp.connId]?.rem ?? "-"} ауд=${pp.stream?.getAudioTracks().length ?? 0} доска=${pp.sbStream?.getAudioTracks().length ?? 0}`
+                `${pp.name}: ${mesh.peerStats[pp.connId]?.state ?? "?"}/${mesh.peerStats[pp.connId]?.ice ?? "?"} ${mesh.peerStats[pp.connId]?.pair ?? "-"} лок=${mesh.peerStats[pp.connId]?.loc ?? "-"} пришл=${mesh.peerStats[pp.connId]?.rem ?? "-"} relayIp=${mesh.peerStats[pp.connId]?.relayIp ?? "-"} ауд=${pp.stream?.getAudioTracks().length ?? 0} доска=${pp.sbStream?.getAudioTracks().length ?? 0}`
             )
             .join(" · ") || "нет собеседников"}
         </div>
@@ -1552,7 +1554,7 @@ export function VoiceConnection({
   const [peerStats, setPeerStats] = useState<
     Record<
       string,
-      { rttMs: number; packetLoss: number; jitterMs: number; state: string; ice?: string; pair?: string; loc?: string; rem?: string }
+      { rttMs: number; packetLoss: number; jitterMs: number; state: string; ice?: string; pair?: string; loc?: string; rem?: string; relayIp?: string }
     >
   >({});
   const [anyPeerConnected, setAnyPeerConnected] = useState(false);
@@ -1789,6 +1791,7 @@ export function VoiceConnection({
         try {
           sender = peer.pc.addTrack(track);
           peer.senders[kind] = sender;
+          peer.needsRenegotiation = true;
         } catch {
           return;
         }
@@ -1926,6 +1929,10 @@ export function VoiceConnection({
       pc.onnegotiationneeded = () => {
         if (peer.makingOffer) return;
         if (pc.signalingState !== "stable") return;
+        // Ответивший на первый оффер не предлагает второй, если после
+        // answer ничего нового не добавилось (без дуэлей офферов)
+        if (peer.answeredInitial && !peer.needsRenegotiation) return;
+        peer.needsRenegotiation = false;
         void initiateOfferRef.current(peer);
       };
 
@@ -1951,6 +1958,7 @@ export function VoiceConnection({
             pair: prev[remoteConnId]?.pair,
             loc: prev[remoteConnId]?.loc,
             rem: prev[remoteConnId]?.rem,
+            relayIp: prev[remoteConnId]?.relayIp,
           },
         }));
       };
@@ -1968,6 +1976,7 @@ export function VoiceConnection({
             pair: prev[remoteConnId]?.pair,
             loc: prev[remoteConnId]?.loc,
             rem: prev[remoteConnId]?.rem,
+            relayIp: prev[remoteConnId]?.relayIp,
           },
         }));
         if (state === "connected") {
@@ -2011,11 +2020,10 @@ export function VoiceConnection({
             void initiateOfferRef.current(peer, true);
           }, delayMs);
         };
-        // Во время ПЕРВОГО подключения рестарты лишь меняют ICE-ufrag и мешают
-        // кандидатам встречаться: "disconnected" до первого connected игнорируем.
-        // Дальше — только после успешного соединения или при FAILED, с бэкоффом.
-        if (state === "disconnected" && peer.everConnected)
-          scheduleRestart(4000 + peer.restartAttempts * 2000);
+        if (state === "disconnected")
+          scheduleRestart(
+            peer.everConnected ? 4000 + peer.restartAttempts * 2000 : 8000
+          );
         if (state === "failed")
           scheduleRestart(3000 + peer.restartAttempts * 3000);
       };
@@ -2036,22 +2044,6 @@ export function VoiceConnection({
     ]
   );
 
-  // Ждём конца сбора ICE-кандидатов, чтобы SDP сразу унёс их адреса:
-  // trickle-сообщения по broadcast могут теряться, а SDP — нет
-  const waitIceGathering = useCallback(async (pc: RTCPeerConnection) => {
-    if (pc.iceGatheringState === "complete") return;
-    await new Promise<void>((resolve) => {
-      const onCh = () => {
-        if (pc.iceGatheringState === "complete") {
-          pc.removeEventListener("icegatheringstatechange", onCh);
-          resolve();
-        }
-      };
-      pc.addEventListener("icegatheringstatechange", onCh);
-      setTimeout(resolve, 8000);
-    });
-  }, []);
-
   const initiateOffer = useCallback(
     async (peer: PeerRuntime, iceRestart = false) => {
       if (peer.makingOffer) return;
@@ -2062,7 +2054,6 @@ export function VoiceConnection({
           iceRestart ? { iceRestart: true } : undefined
         );
         await peer.pc.setLocalDescription(offer);
-        await waitIceGathering(peer.pc);
         broadcastTo(peer.connId, {
           type: "offer",
           description: peer.pc.localDescription ?? offer,
@@ -2073,7 +2064,7 @@ export function VoiceConnection({
         peer.makingOffer = false;
       }
     },
-    [broadcastTo, syncPeerSenders, waitIceGathering]
+    [broadcastTo, syncPeerSenders]
   );
 
   initiateOfferRef.current = initiateOffer;
@@ -2184,7 +2175,8 @@ export function VoiceConnection({
           await flushCandidates(peer);
           const answer = await peer.pc.createAnswer();
           await peer.pc.setLocalDescription(answer);
-          await waitIceGathering(peer.pc);
+          peer.answeredInitial = true;
+          peer.needsRenegotiation = false;
           broadcastTo(peer.connId, {
             type: "answer",
             description: peer.pc.localDescription ?? answer,
@@ -2207,7 +2199,7 @@ export function VoiceConnection({
         }
       }
     },
-    [broadcastTo, closePeer, createPeer, flushCandidates, refreshPeers, syncPeerSenders, waitIceGathering]
+    [broadcastTo, closePeer, createPeer, flushCandidates, refreshPeers, syncPeerSenders]
   );
 
   // Канал сигналинга: presence + broadcast через Supabase
@@ -2709,6 +2701,18 @@ export function VoiceConnection({
               }
             }
           });
+          let relayIp = peerStats[peer.connId]?.relayIp;
+          if (!relayIp) {
+            report.forEach((s) => {
+              const sc = s as unknown as { candidateType?: string; ip?: string; address?: string };
+              if (
+                !relayIp &&
+                s.type === "local-candidate" &&
+                sc.candidateType === "relay"
+              )
+                relayIp = sc.ip ?? sc.address;
+            });
+          }
           const locStr = `h${tally.lh}s${tally.ls}r${tally.lr}`;
           const remStr = `h${tally.rh}s${tally.rs}r${tally.rr}`;
           report.forEach((s) => {
@@ -2746,6 +2750,7 @@ export function VoiceConnection({
               pair,
               loc: locStr,
               rem: remStr,
+              relayIp,
             },
           }));
         } catch {}
