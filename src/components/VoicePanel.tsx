@@ -1,16 +1,16 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
 import {
-  LiveKitRoom,
-  RoomAudioRenderer,
-  useConnectionState,
-  useParticipants,
-  useLocalParticipant,
-  useTracks,
-  VideoTrack,
-} from "@livekit/components-react";
-import { ConnectionState, Track } from "livekit-client";
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import type { RealtimeChannel } from "@supabase/supabase-js";
+import { supabase } from "@/lib/supabase";
 import { sounds } from "@/lib/sounds";
 
 export interface VoiceMemberInfo {
@@ -37,6 +37,99 @@ interface VoiceStageProps {
   roomName?: string;
 }
 
+// ============================================================
+// WebRTC mesh: сигналинг через Supabase Realtime (presence+broadcast),
+// медиа напрямую между браузерами (STUN/TURN). Никакого livekit.cloud —
+// его домены провайдер друга может блокировать, а Supabase у него работает.
+// ============================================================
+
+const ICE_SERVERS: RTCIceServer[] = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:openrelay.metered.ca:3478" },
+  {
+    urls: "turn:openrelay.metered.ca:80",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
+    urls: "turn:openrelay.metered.ca:443?transport=tcp",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
+    urls: "turn:openrelay.metered.ca:3389",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
+    urls: "turns:openrelay.metered.ca:5349",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+];
+
+interface MeshPeer {
+  connId: string;
+  userId: string;
+  name: string;
+  stream: MediaStream;
+  screenStream: MediaStream;
+  micOn: boolean;
+  screenActive: boolean;
+}
+
+interface PeerRuntime extends MeshPeer {
+  pc: RTCPeerConnection;
+  senders: {
+    mic?: RTCRtpSender;
+    cam?: RTCRtpSender;
+    screen?: RTCRtpSender;
+  };
+  makingOffer: boolean;
+  polite: boolean;
+  screenTrackId?: string;
+  pendingCandidates: RTCIceCandidateInit[];
+}
+
+interface SignalPayload {
+  to: string;
+  from: string;
+  userId?: string;
+  name?: string;
+  type: string;
+  description?: RTCSessionDescriptionInit;
+  candidate?: RTCIceCandidateInit;
+  enabled?: boolean;
+  active?: boolean;
+  trackId?: string;
+}
+
+interface VoiceMeshContextValue {
+  ready: boolean;
+  peers: MeshPeer[];
+  localUserId: string;
+  localName: string;
+  localMicTrack: MediaStreamTrack | null;
+  localCamTrack: MediaStreamTrack | null;
+  localScreenTrack: MediaStreamTrack | null;
+  isMicOn: boolean;
+  isCamOn: boolean;
+  isScreenOn: boolean;
+  micError: string | null;
+  speakingByConn: Record<string, boolean>;
+  setMicEnabled: (on: boolean) => Promise<void>;
+  toggleCamera: () => Promise<void>;
+  toggleScreen: () => Promise<void>;
+}
+
+const VoiceMeshContext = createContext<VoiceMeshContextValue | null>(null);
+
+function mediaErrorText(err: unknown) {
+  return err instanceof Error && err.message
+    ? err.message
+    : "Нет доступа к устройству";
+}
+
 export function VoiceStage({
   channelTitle,
   onLeave,
@@ -50,128 +143,82 @@ export function VoiceStage({
   autoCamera = false,
   roomName,
 }: VoiceStageProps) {
-  const participants = useParticipants();
-  const {
-    localParticipant,
-    isMicrophoneEnabled,
-    isCameraEnabled,
-    isScreenShareEnabled,
-  } = useLocalParticipant();
-  const connectionState = useConnectionState();
-  const [micError, setMicError] = useState<string | null>(null);
-  const [connectingTooLong, setConnectingTooLong] = useState(false);
-  const [roomInfo, setRoomInfo] = useState<{
-    ok: boolean;
-    host?: string;
-    error?: string;
-    participants?: { identity: string; name: string }[];
-  } | null>(null);
-
-  const cameraTracks = useTracks([Track.Source.Camera], {
-    onlySubscribed: false,
-  }).filter((t) => !t.publication.isMuted);
-
-  const screenTracks = useTracks([Track.Source.ScreenShare], {
-    onlySubscribed: false,
-  }).filter((t) => !t.publication.isMuted);
-
+  const mesh = useContext(VoiceMeshContext);
   const containerRef = useRef<HTMLDivElement>(null);
+  const autoCameraAppliedRef = useRef(false);
 
-  // Дефен/мьют из родителя (кнопки в сайдбаре) реально управляют микрофоном LiveKit.
-  // Включаем микрофон только после фактического подключения к комнате и
-  // показываем ошибку, если браузер запретил доступ к микрофону.
-  useEffect(() => {
-    if (connectionState !== ConnectionState.Connected) return;
-    if (deafened || micMuted) {
-      if (isMicrophoneEnabled) {
-        localParticipant.setMicrophoneEnabled(false).catch(() => {});
-      }
-      return;
-    }
-    if (!isMicrophoneEnabled) {
-      localParticipant
-        .setMicrophoneEnabled(true)
-        .then((enabled) => {
-          if (enabled) setMicError(null);
-        })
-        .catch((err) => {
-          setMicError(
-            err instanceof Error && err.message
-              ? err.message
-              : "Нет доступа к микрофону"
-          );
-        });
-    }
-  }, [
-    connectionState,
-    deafened,
-    micMuted,
-    isMicrophoneEnabled,
-    localParticipant,
-  ]);
+  const localCamStream = useMemo(
+    () => (mesh?.localCamTrack ? new MediaStream([mesh.localCamTrack]) : null),
+    [mesh?.localCamTrack]
+  );
+  const localScreenStream = useMemo(
+    () =>
+      mesh?.localScreenTrack
+        ? new MediaStream([mesh.localScreenTrack])
+        : null,
+    [mesh?.localScreenTrack]
+  );
 
-  // Явно подписываемся на микрофон каждого собеседника — без этого
-  // RemoteTrackPublication может остаться unsubscribed и звука не будет.
-  useEffect(() => {
-    participants.forEach((p) => {
-      if (p.isLocal) return;
-      const publication = p.getTrackPublication(Track.Source.Microphone);
-      const remotePublication = publication as
-        | { isSubscribed?: boolean; setSubscribed?: (v: boolean) => void }
-        | undefined;
-      if (remotePublication && !remotePublication.isSubscribed) {
-        remotePublication.setSubscribed?.(true);
+  const participants = useMemo(() => {
+    if (!mesh) return [];
+    return [
+      {
+        connId: "local",
+        userId: mesh.localUserId,
+        name: mesh.localName,
+        isLocal: true,
+        stream: localCamStream,
+        micOn: mesh.isMicOn,
+        speaking: !!mesh.speakingByConn.local,
+      },
+      ...mesh.peers.map((p) => ({
+        connId: p.connId,
+        userId: p.userId,
+        name: p.name,
+        isLocal: false,
+        stream: p.stream,
+        micOn: p.micOn,
+        speaking: !!mesh.speakingByConn[p.connId],
+      })),
+    ];
+  }, [mesh, localCamStream]);
+
+  const screenTiles = useMemo(() => {
+    if (!mesh) return [];
+    const tiles: { id: string; name: string; stream: MediaStream }[] = [];
+    if (mesh.isScreenOn && localScreenStream) {
+      tiles.push({ id: "local", name: mesh.localName, stream: localScreenStream });
+    }
+    mesh.peers.forEach((p) => {
+      if (p.screenActive && p.screenStream.getVideoTracks().length > 0) {
+        tiles.push({ id: p.connId, name: p.name, stream: p.screenStream });
       }
     });
-  }, [participants]);
+    return tiles;
+  }, [mesh, localScreenStream]);
 
-  // Серверная правда о комнате: сколько участников видит сам LiveKit.
-  // Отличает «второй не дошёл до комнаты» от «клиент не отрисовал второго».
+  // Синхронизация микрофона с пропсами (сайдбар/дефен)
   useEffect(() => {
-    if (!roomName) return;
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const res = await fetch(
-          `/api/livekit/room-info?room=${encodeURIComponent(roomName)}`
-        );
-        const data = await res.json();
-        if (!cancelled) setRoomInfo(data);
-      } catch {
-        if (!cancelled) setRoomInfo({ ok: false, error: "network" });
-      }
-    };
-    load();
-    const id = setInterval(load, 3000);
-    return () => {
-      cancelled = true;
-      clearInterval(id);
-    };
-  }, [roomName]);
-
-  // Зависшее подключение >12 секунд — почти всегда сеть пользователя
-  // (провайдер/роутер/антивирус блокирует wss к LiveKit или UDP).
-  useEffect(() => {
-    if (connectionState === ConnectionState.Connected) {
-      setConnectingTooLong(false);
-      return;
-    }
-    setConnectingTooLong(false);
-    const id = setTimeout(() => setConnectingTooLong(true), 12000);
-    return () => clearTimeout(id);
-  }, [connectionState]);
-
-  // Видеозвонок в ЛС: камеру включаем сами один раз при входе
-  const autoCameraAppliedRef = useRef(false);
-  useEffect(() => {
-    if (autoCamera && !autoCameraAppliedRef.current && !isCameraEnabled) {
-      autoCameraAppliedRef.current = true;
-      localParticipant.setCameraEnabled(true).catch(() => {});
+    if (!mesh || !mesh.ready) return;
+    const desired = !deafened && !micMuted;
+    if (desired && (!mesh.isMicOn || !mesh.localMicTrack)) {
+      void mesh.setMicEnabled(true);
+    } else if (!desired && mesh.isMicOn) {
+      void mesh.setMicEnabled(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoCamera, localParticipant]);
+  }, [mesh?.ready, deafened, micMuted, mesh?.isMicOn, mesh?.localMicTrack]);
 
-  // Дефен глушит ВЫХОДЯЩИЙ звук на уровне <audio> элементов (страховка к RoomAudioRenderer)
+  // Видеозвонок в ЛС: камеру включаем сами один раз при входе
+  useEffect(() => {
+    if (autoCamera && mesh?.ready && !mesh.isCamOn && !autoCameraAppliedRef.current) {
+      autoCameraAppliedRef.current = true;
+      void mesh.toggleCamera();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoCamera, mesh?.ready, mesh?.isCamOn]);
+
+  // Дефен глушит входящий звук на уровне <audio> элементов
   useEffect(() => {
     containerRef.current
       ?.querySelectorAll("audio")
@@ -179,43 +226,55 @@ export function VoiceStage({
         el.muted = deafened;
         if (!deafened) el.volume = 1;
       });
-  }, [deafened, participants]);
+  }, [deafened, mesh?.peers]);
 
+  // Участники наружу (для сайдбара в серверном режиме)
+  const membersKey = participants
+    .map((p) => `${p.userId}|${p.name}|${p.micOn}|${p.speaking}`)
+    .join(";;") + String(deafened);
   useEffect(() => {
-    if (!onMembersChange) return;
+    if (!onMembersChange || !mesh) return;
     onMembersChange(
       participants.map((p) => ({
-        // identity подключения = userId + _join_суффикс; наружу отдаём базовый userId
-        identity: /^[0-9a-f-]{36}/i.test(p.identity)
-          ? p.identity.slice(0, 36)
-          : p.identity,
-        name: p.name || p.identity,
-        // При дефене не показываем «говорит» даже если LiveKit это видит
-        isSpeaking: !deafened && p.isSpeaking,
-        isMuted: !p.isMicrophoneEnabled,
+        identity: p.userId,
+        name: p.name,
+        isSpeaking: !deafened && p.speaking,
+        isMuted: !p.micOn,
       }))
     );
-  }, [participants, onMembersChange, deafened]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [membersKey]);
+
+  if (!mesh) {
+    return (
+      <div className="flex-1 flex items-center justify-center bg-[#0b0c10] text-zinc-400 text-sm">
+        Подключение к голосовому каналу…
+      </div>
+    );
+  }
 
   const toggleMic = () => {
     if (deafened) {
-      // Включение микрофона при дефене = undeafen
       sounds.undeafen();
       setDeafened(false);
       setMicMuted(false);
       return;
     }
-    const nextEnabled = !isMicrophoneEnabled;
-    if (nextEnabled) sounds.unmute();
+    const next = !mesh.isMicOn;
+    if (next) sounds.unmute();
     else sounds.mute();
-    setMicMuted(!nextEnabled);
-    localParticipant.setMicrophoneEnabled(nextEnabled);
+    setMicMuted(!next);
+    void mesh.setMicEnabled(next);
   };
-  const toggleCam = () => localParticipant.setCameraEnabled(!isCameraEnabled);
+
+  const toggleCam = () => {
+    void mesh.toggleCamera();
+  };
+
   const toggleScreen = () => {
-    if (isScreenShareEnabled) sounds.screenShareStop();
+    if (mesh.isScreenOn) sounds.screenShareStop();
     else sounds.screenShareStart();
-    localParticipant.setScreenShareEnabled(!isScreenShareEnabled);
+    void mesh.toggleScreen();
   };
 
   const gridCols =
@@ -232,107 +291,65 @@ export function VoiceStage({
       ref={containerRef}
       className="flex-1 flex flex-col bg-[#0b0c10] relative overflow-hidden"
     >
-      {(connectionState !== ConnectionState.Connected ||
+      {(mesh.micError ||
+        !mesh.ready ||
         participants.length <= 1 ||
-        micError ||
-        (!deafened && !micMuted && !isMicrophoneEnabled)) && (
+        (!deafened && !micMuted && !mesh.isMicOn)) && (
         <div className="shrink-0 px-4 pt-3 flex justify-center">
           <div className="max-w-3xl w-full rounded-xl border border-amber-400/25 bg-amber-500/10 text-amber-200 text-xs leading-relaxed px-3.5 py-2.5 text-center">
-            {micError ? (
+            {mesh.micError ? (
               <span className="flex flex-wrap items-center justify-center gap-2">
                 <span>
-                  Нет доступа к микрофону: {micError}. Разреши доступ к микрофону
-                  в браузере (значок замка рядом с адресом) — иначе тебя не
-                  будет слышно.
+                  Нет доступа к микрофону: {mesh.micError}. Разреши доступ к
+                  микрофону в браузере (значок замка рядом с адресом) — иначе
+                  тебя не будет слышно.
                 </span>
                 <button
-                  onClick={() => {
-                    setMicError(null);
-                    localParticipant
-                      .setMicrophoneEnabled(true)
-                      .then((enabled) => {
-                        if (!enabled) {
-                          setMicError(
-                            "Браузер не включил микрофон. Проверь разрешение сайта."
-                          );
-                        }
-                      })
-                      .catch((err) => {
-                        setMicError(
-                          err instanceof Error && err.message
-                            ? err.message
-                            : "Нет доступа к микрофону"
-                        );
-                      });
-                  }}
+                  onClick={() => void mesh.setMicEnabled(true)}
                   className="px-2.5 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 text-amber-100 font-semibold shrink-0"
                 >
                   Разрешить микрофон
                 </button>
               </span>
-            ) : connectionState !== ConnectionState.Connected ? (
-              connectionState === ConnectionState.Reconnecting ||
-              connectionState === ConnectionState.SignalReconnecting ? (
-                <>
-                  Соединение с голосовым сервером оборвалось, попытка
-                  переподключения… Если это повторяется — ваша сеть рвёт
-                  соединение с LiveKit (провайдер, роутер, VPN или антивирус).
-                </>
-              ) : connectingTooLong ? (
-                <>
-                  Подключение не устанавливается уже больше 12 секунд. Это
-                  почти всегда ваша сеть: провайдер/роутер/антивирус блокирует
-                  соединение с LiveKit Cloud. Попробуйте: мобильный интернет
-                  вместо Wi-Fi, выключить VPN и блокировщик рекламы, открыть
-                  сайт в обычном окне Chrome/Edge (не инкогнито), другой
-                  браузер. У собеседника при этом сервер видит только его —
-                  потому что вы до комнаты не дошли.
-                </>
-              ) : (
-                <>Подключение к голосовому серверу LiveKit…</>
-              )
+            ) : !mesh.ready ? (
+              <>
+                Подключение голосового канала через сервер… Если это висит
+                дольше пары секунд — открой DevTools (F12 → Console) и пришли
+                скриншот ошибок.
+              </>
             ) : participants.length <= 1 ? (
-              roomInfo?.participants && roomInfo.participants.length > 1 ? (
-                <>
-                  Сервер LiveKit уже видит участников:{" "}
-                  {roomInfo.participants.map((p) => p.name).join(", ")} — но ваш
-                  экран показывает одного. Переподключитесь: выйдите из
-                  голосового канала/звонка и зайдите снова.
-                  {roomInfo.host ? ` Сервер: ${roomInfo.host}.` : ""}
-                </>
-              ) : (
-                <>
-                  Пока в комнате только вы (участников на экране:{" "}
-                  {participants.length}). Сервер LiveKit видит:{" "}
-                  {roomInfo?.ok
-                    ? `${roomInfo.participants?.length ?? 0}`
-                    : roomInfo?.error || "нет данных"}
-                  . Второй человек должен зайти в этот же голосовой канал или
-                  принять DM-звонок по тому же публичному адресу сайта.
-                  {roomName ? ` Комната: …${roomName.slice(-8)}.` : ""}
-                  {roomInfo?.host ? ` Сервер: ${roomInfo.host}.` : ""} Ваш
-                  identity: …
-                  {localParticipant.identity.slice(0, 36).slice(-6)}.
-                </>
-              )
+              <>
+                Пока в канале только вы. Второй человек должен зайти в этот же
+                голосовой канал или принять DM-звонок.
+                {roomName ? ` Комната: …${roomName.slice(-8)}.` : ""}
+              </>
             ) : (
               <>Ваш микрофон сейчас выключен — собеседник вас не слышит.</>
             )}
           </div>
         </div>
       )}
+
       <div
         className={`flex-1 flex items-center justify-center overflow-y-auto ${
           dmCall ? "p-4" : "p-6"
         }`}
       >
         <div className={`grid ${gridCols} gap-4 w-full mx-auto`}>
-          {screenTracks.map((st) => (
+          {screenTiles.map((st) => (
             <div
-              key={`screen-${st.participant.identity}`}
+              key={`screen-${st.id}`}
               className="relative aspect-video rounded-2xl overflow-hidden flex items-center justify-center border-2 border-indigo-500/60 bg-black"
             >
-              <VideoTrack trackRef={st} className="w-full h-full object-contain bg-black" />
+              <video
+                autoPlay
+                playsInline
+                muted
+                className="w-full h-full object-contain bg-black"
+                ref={(el) => {
+                  if (el && el.srcObject !== st.stream) el.srcObject = st.stream;
+                }}
+              />
               <button
                 onClick={(e) => {
                   const tile = e.currentTarget.parentElement;
@@ -347,25 +364,19 @@ export function VoiceStage({
               </button>
               <div className="absolute left-3 bottom-3 px-2.5 py-1 rounded-lg bg-black/65 backdrop-blur text-xs font-medium text-white flex items-center gap-1.5">
                 <span className="text-rose-400">●</span>
-                <span>Экран: {st.participant.name || st.participant.identity}</span>
+                <span>Экран: {st.name}</span>
               </div>
             </div>
           ))}
 
           {participants.map((p) => {
-            const pCam = cameraTracks.find(
-              (t) => t.participant.identity === p.identity
-            );
-            const initial = (p.name || p.identity || "?")[0].toUpperCase();
-            const baseIdentity = /^[0-9a-f-]{36}/i.test(p.identity)
-              ? p.identity.slice(0, 36)
-              : p.identity;
-            const avatarUrl =
-              avatarMap?.[baseIdentity] ?? avatarMap?.[p.identity] ?? null;
-            const speaking = !deafened && p.isSpeaking;
+            const videoTrack = p.stream?.getVideoTracks()[0] ?? null;
+            const initial = (p.name || "?")[0].toUpperCase();
+            const avatarUrl = avatarMap?.[p.userId] ?? null;
+            const speaking = !deafened && p.speaking;
             return (
               <div
-                key={p.identity}
+                key={p.connId}
                 className={`relative overflow-hidden flex items-center justify-center transition-all ${
                   dmCall
                     ? `h-44 md:h-52 rounded-2xl border-2 bg-black ${
@@ -380,11 +391,25 @@ export function VoiceStage({
                       } bg-gradient-to-br from-[#23242e] to-[#171820]`
                 }`}
               >
-                {pCam ? (
+                {!p.isLocal && p.stream && (
+                  <audio
+                    autoPlay
+                    className="hidden"
+                    ref={(el) => {
+                      if (el && el.srcObject !== p.stream) el.srcObject = p.stream;
+                    }}
+                  />
+                )}
+                {videoTrack ? (
                   <>
-                    <VideoTrack
-                      trackRef={pCam}
+                    <video
+                      autoPlay
+                      playsInline
+                      muted
                       className="w-full h-full object-contain bg-black"
+                      ref={(el) => {
+                        if (el && el.srcObject !== p.stream) el.srcObject = p.stream;
+                      }}
                     />
                     <button
                       onClick={(e) => {
@@ -421,8 +446,8 @@ export function VoiceStage({
                       speaking ? "bg-emerald-400" : "bg-zinc-500"
                     }`}
                   />
-                  <span>{p.name || p.identity}</span>
-                  {!p.isMicrophoneEnabled && (
+                  <span>{p.name}</span>
+                  {!p.micOn && (
                     <span className="text-rose-400 text-[11px]" title="Микрофон выключен">
                       🔇
                     </span>
@@ -443,14 +468,14 @@ export function VoiceStage({
         <div className="flex items-center gap-2 bg-[#1c1d24]/95 backdrop-blur-xl border border-white/10 rounded-2xl px-3 py-2 shadow-2xl">
           <button
             onClick={toggleMic}
-            title={isMicrophoneEnabled ? "Выключить микрофон" : "Включить микрофон"}
+            title={mesh.isMicOn ? "Выключить микрофон" : "Включить микрофон"}
             className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg transition ${
-              isMicrophoneEnabled
+              mesh.isMicOn
                 ? "bg-white/[0.08] hover:bg-white/[0.15] text-white"
                 : "bg-rose-500/20 text-rose-400 hover:bg-rose-500/30"
             }`}
           >
-            {isMicrophoneEnabled ? "🎤" : "🔇"}
+            {mesh.isMicOn ? "🎤" : "🔇"}
           </button>
 
           <button
@@ -479,7 +504,7 @@ export function VoiceStage({
             onClick={toggleCam}
             title="Камера"
             className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg transition ${
-              isCameraEnabled
+              mesh.isCamOn
                 ? "bg-emerald-500/25 text-emerald-300"
                 : "bg-white/[0.08] hover:bg-white/[0.15] text-zinc-300"
             }`}
@@ -491,7 +516,7 @@ export function VoiceStage({
             onClick={toggleScreen}
             title="Демонстрация экрана"
             className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg transition ${
-              isScreenShareEnabled
+              mesh.isScreenOn
                 ? "bg-emerald-500/25 text-emerald-300"
                 : "bg-white/[0.08] hover:bg-white/[0.15] text-zinc-300"
             }`}
@@ -508,8 +533,6 @@ export function VoiceStage({
           </button>
         </div>
       </div>
-
-      <RoomAudioRenderer />
     </div>
   );
 }
@@ -529,107 +552,600 @@ export function VoiceConnection({
   onLeave,
   children,
 }: VoiceConnectionProps) {
-  const [token, setToken] = useState<string | null>(null);
-  const [wsUrl, setWsUrl] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const mountedRef = useRef(true);
-  // Уникальный suffix на каждое подключение: одинаковый identity у двух
-  // подключений выбивает первое из комнаты (LiveKit заменяет участника).
-  const connSuffixRef = useRef(Math.random().toString(36).slice(2, 10));
-  const livekitIdentity = `${userId}_join_${connSuffixRef.current}`;
+  const connIdRef = useRef(`${userId}_${Math.random().toString(36).slice(2, 10)}`);
+  const joinedAtRef = useRef(Date.now());
+  const channelRef = useRef<RealtimeChannel | null>(null);
+  const peersRef = useRef<Map<string, PeerRuntime>>(new Map());
+  const initiateOfferRef = useRef<(peer: PeerRuntime) => Promise<void>>(async () => {});
 
+  const micTrackRef = useRef<MediaStreamTrack | null>(null);
+  const camTrackRef = useRef<MediaStreamTrack | null>(null);
+  const screenTrackRef = useRef<MediaStreamTrack | null>(null);
+
+  const [ready, setReady] = useState(false);
+  const [peers, setPeers] = useState<PeerRuntime[]>([]);
+  const [localMicTrack, setLocalMicTrack] = useState<MediaStreamTrack | null>(null);
+  const [localCamTrack, setLocalCamTrack] = useState<MediaStreamTrack | null>(null);
+  const [localScreenTrack, setLocalScreenTrack] =
+    useState<MediaStreamTrack | null>(null);
+  const [isMicOn, setIsMicOn] = useState(false);
+  const [isCamOn, setIsCamOn] = useState(false);
+  const [isScreenOn, setIsScreenOn] = useState(false);
+  const [micError, setMicError] = useState<string | null>(null);
+  const [speakingByConn, setSpeakingByConn] = useState<Record<string, boolean>>({});
+
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const analyserCacheRef = useRef(new WeakMap<MediaStreamTrack, AnalyserNode>());
+
+  const refreshPeers = useCallback(() => {
+    setPeers(Array.from(peersRef.current.values()));
+  }, []);
+
+  const broadcast = useCallback((payload: SignalPayload) => {
+    channelRef.current
+      ?.send({ type: "broadcast", event: "signal", payload })
+      .catch(() => {});
+  }, []);
+
+  const broadcastTo = useCallback(
+    (to: string, payload: Partial<SignalPayload>) => {
+      broadcast({
+        to,
+        from: connIdRef.current,
+        userId,
+        name: displayName,
+        type: payload.type ?? "",
+        ...payload,
+      });
+    },
+    [broadcast, displayName, userId]
+  );
+
+  const syncPeerSenders = useCallback((peer: PeerRuntime) => {
+    const sync = (
+      kind: "mic" | "cam" | "screen",
+      track: MediaStreamTrack | null
+    ) => {
+      let sender = peer.senders[kind];
+      if (!sender) {
+        if (!track) return;
+        try {
+          sender = peer.pc.addTrack(track);
+          peer.senders[kind] = sender;
+        } catch {
+          return;
+        }
+      } else {
+        sender.replaceTrack(track).catch(() => {});
+      }
+    };
+    sync("mic", micTrackRef.current);
+    sync("cam", camTrackRef.current);
+    sync("screen", screenTrackRef.current);
+  }, []);
+
+  const syncAllSenders = useCallback(() => {
+    peersRef.current.forEach((peer) => syncPeerSenders(peer));
+  }, [syncPeerSenders]);
+
+  const closePeer = useCallback(
+    (connId: string) => {
+      const peer = peersRef.current.get(connId);
+      if (!peer) return;
+      peersRef.current.delete(connId);
+      try {
+        peer.pc.close();
+      } catch {}
+      [micTrackRef, camTrackRef, screenTrackRef].forEach(() => {});
+      refreshPeers();
+    },
+    [refreshPeers]
+  );
+
+  const createPeer = useCallback(
+    (remoteConnId: string, remoteUserId: string, remoteName: string) => {
+      const existing = peersRef.current.get(remoteConnId);
+      if (existing) return existing;
+
+      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      const peer: PeerRuntime = {
+        connId: remoteConnId,
+        userId: remoteUserId,
+        name: remoteName,
+        stream: new MediaStream(),
+        screenStream: new MediaStream(),
+        micOn: true,
+        screenActive: false,
+        pc,
+        senders: {},
+        makingOffer: false,
+        polite: connIdRef.current < remoteConnId,
+        pendingCandidates: [],
+      };
+
+      pc.ontrack = (e) => {
+        const track = e.track;
+        const attach = (t: MediaStreamTrack) => {
+          if (t.kind === "video" && peer.screenTrackId && t.id === peer.screenTrackId) {
+            if (!peer.screenStream.getTracks().includes(t)) {
+              peer.screenStream.addTrack(t);
+            }
+          } else if (!peer.stream.getTracks().includes(t)) {
+            peer.stream.addTrack(t);
+          }
+        };
+        attach(track);
+        if (track.kind === "video") {
+          track.onmute = () => {
+            peer.stream.removeTrack(track);
+            peer.screenStream.removeTrack(track);
+            refreshPeers();
+          };
+          track.onunmute = () => {
+            attach(track);
+            refreshPeers();
+          };
+        }
+        refreshPeers();
+      };
+
+      // Микрофон/камера/экран добавились уже после первого offer —
+      // без повторного offer собеседник новый трек не получит.
+      pc.onnegotiationneeded = () => {
+        if (peer.makingOffer) return;
+        if (pc.signalingState !== "stable") return;
+        void initiateOfferRef.current(peer);
+      };
+
+      pc.onicecandidate = (e) => {
+        if (e.candidate) {
+          broadcastTo(remoteConnId, {
+            type: "ice",
+            candidate: e.candidate.toJSON(),
+          });
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === "failed") {
+          try {
+            pc.restartIce();
+          } catch {}
+        }
+      };
+
+      peersRef.current.set(remoteConnId, peer);
+      syncPeerSenders(peer);
+      refreshPeers();
+      return peer;
+    },
+    [broadcastTo, refreshPeers, syncPeerSenders]
+  );
+
+  const initiateOffer = useCallback(
+    async (peer: PeerRuntime) => {
+      if (peer.makingOffer) return;
+      peer.makingOffer = true;
+      try {
+        syncPeerSenders(peer);
+        const offer = await peer.pc.createOffer();
+        await peer.pc.setLocalDescription(offer);
+        broadcastTo(peer.connId, {
+          type: "offer",
+          description: peer.pc.localDescription ?? offer,
+        });
+      } catch (e) {
+        console.error("[VoiceMesh] offer failed", e);
+      } finally {
+        peer.makingOffer = false;
+      }
+    },
+    [broadcastTo, syncPeerSenders]
+  );
+
+  initiateOfferRef.current = initiateOffer;
+
+  const flushCandidates = useCallback(async (peer: PeerRuntime) => {
+    if (!peer.pc.remoteDescription || peer.pendingCandidates.length === 0) return;
+    const queued = peer.pendingCandidates.splice(0);
+    for (const candidate of queued) {
+      try {
+        await peer.pc.addIceCandidate(candidate);
+      } catch {}
+    }
+  }, []);
+
+  const handleSignal = useCallback(
+    async (payload: SignalPayload) => {
+      if (!payload || payload.from === connIdRef.current) return;
+      if (payload.to !== "*" && payload.to !== connIdRef.current) return;
+
+      if (payload.type === "leave") {
+        closePeer(payload.from);
+        return;
+      }
+      if (payload.type === "mic") {
+        const peer = peersRef.current.get(payload.from);
+        if (peer) {
+          peer.micOn = !!payload.enabled;
+          refreshPeers();
+        }
+        return;
+      }
+      if (payload.type === "screen") {
+        const peer = peersRef.current.get(payload.from);
+        if (peer) {
+          peer.screenActive = !!payload.active;
+          peer.screenTrackId = payload.trackId;
+          if (payload.active && payload.trackId) {
+            const track = peer.stream
+              .getTracks()
+              .find((t) => t.id === payload.trackId);
+            if (track) {
+              peer.stream.removeTrack(track);
+              if (!peer.screenStream.getTracks().includes(track)) {
+                peer.screenStream.addTrack(track);
+              }
+            }
+          }
+          refreshPeers();
+        }
+        return;
+      }
+
+      const peer = createPeer(
+        payload.from,
+        payload.userId || payload.from,
+        payload.name || payload.from
+      );
+
+      if (payload.type === "offer" && payload.description) {
+        if (peer.makingOffer && !peer.polite) return;
+        try {
+          await peer.pc.setRemoteDescription(payload.description);
+          syncPeerSenders(peer);
+          await flushCandidates(peer);
+          const answer = await peer.pc.createAnswer();
+          await peer.pc.setLocalDescription(answer);
+          broadcastTo(peer.connId, {
+            type: "answer",
+            description: peer.pc.localDescription ?? answer,
+          });
+        } catch (e) {
+          console.error("[VoiceMesh] answer failed", e);
+        }
+      } else if (payload.type === "answer" && payload.description) {
+        try {
+          await peer.pc.setRemoteDescription(payload.description);
+          await flushCandidates(peer);
+        } catch {}
+      } else if (payload.type === "ice" && payload.candidate) {
+        if (peer.pc.remoteDescription) {
+          try {
+            await peer.pc.addIceCandidate(payload.candidate);
+          } catch {}
+        } else {
+          peer.pendingCandidates.push(payload.candidate);
+        }
+      }
+    },
+    [broadcastTo, closePeer, createPeer, flushCandidates, refreshPeers, syncPeerSenders]
+  );
+
+  // Канал сигналинга: presence + broadcast через Supabase
   useEffect(() => {
-    mountedRef.current = true;
+    const connId = connIdRef.current;
+    const channel = supabase.channel(`voice:${roomName}`, {
+      config: { presence: { key: connId } },
+    });
+    channelRef.current = channel;
+
+    const peersFromPresence = () => {
+      const state = channel.presenceState() as unknown as Record<
+        string,
+        Array<Record<string, unknown>>
+      >;
+      const list: { connId: string; userId: string; name: string; joinedAt: number }[] = [];
+      Object.entries(state).forEach(([key, vals]) => {
+        if (key === connId) return;
+        const first = vals?.[0];
+        if (!first) return;
+        list.push({
+          connId: key,
+          userId: String(first.userId ?? key),
+          name: String(first.name ?? key),
+          joinedAt: Number(first.joinedAt ?? 0),
+        });
+      });
+      return list;
+    };
+
+    const discoverPeers = () => {
+      peersFromPresence().forEach((remote) => {
+        if (!peersRef.current.has(remote.connId)) {
+          const peer = createPeer(remote.connId, remote.userId, remote.name);
+          // Кто зашёл позже — тот и предлагает соединение (без дуэли офферов)
+          if (remote.joinedAt && remote.joinedAt < joinedAtRef.current) {
+            void initiateOffer(peer);
+          }
+        }
+      });
+    };
+
+    channel.on("presence", { event: "sync" }, () => {
+      discoverPeers();
+    });
+    channel.on("presence", { event: "join" }, ({ key, newPresences }) => {
+      if (key === connId) return;
+      const first = (newPresences as unknown as Array<Record<string, unknown>>)?.[0];
+      createPeer(
+        key,
+        String(first?.userId ?? key),
+        String(first?.name ?? key)
+      );
+    });
+    channel.on("presence", { event: "leave" }, ({ key }) => {
+      if (key !== connId) closePeer(key);
+    });
+    channel.on("broadcast", { event: "signal" }, ({ payload }) => {
+      void handleSignal(payload as SignalPayload);
+    });
+
+    const subscription = channel.subscribe(async (status) => {
+      if (status === "SUBSCRIBED") {
+        setReady(true);
+        await channel.track({
+          userId,
+          name: displayName,
+          connId,
+          joinedAt: joinedAtRef.current,
+        });
+        discoverPeers();
+      }
+    });
+
     return () => {
-      mountedRef.current = false;
+      broadcast({
+        to: "*",
+        from: connId,
+        userId,
+        name: displayName,
+        type: "leave",
+      });
+      peersRef.current.forEach((peer) => {
+        try {
+          peer.pc.close();
+        } catch {}
+      });
+      peersRef.current.clear();
+      setPeers([]);
+      setReady(false);
+      channelRef.current = null;
+      void supabase.removeChannel(channel);
+      void subscription;
+    };
+  }, [
+    roomName,
+    displayName,
+    userId,
+    broadcast,
+    closePeer,
+    createPeer,
+    handleSignal,
+    initiateOffer,
+  ]);
+
+  // Локальные треки
+  const setMicEnabled = useCallback(
+    async (on: boolean) => {
+      if (on) {
+        try {
+          let track = micTrackRef.current;
+          if (!track || track.readyState !== "live") {
+            const stream = await navigator.mediaDevices.getUserMedia({
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+              },
+            });
+            track = stream.getAudioTracks()[0];
+            micTrackRef.current = track;
+            setLocalMicTrack(track);
+          }
+          track.enabled = true;
+          setIsMicOn(true);
+          setMicError(null);
+        } catch (e) {
+          console.error("[VoiceMesh] mic failed", e);
+          setMicError(mediaErrorText(e));
+          setIsMicOn(false);
+          return;
+        }
+      } else {
+        if (micTrackRef.current) micTrackRef.current.enabled = false;
+        setIsMicOn(false);
+      }
+      syncAllSenders();
+      broadcast({
+        to: "*",
+        from: connIdRef.current,
+        userId,
+        name: displayName,
+        type: "mic",
+        enabled: on,
+      });
+    },
+    [broadcast, displayName, syncAllSenders, userId]
+  );
+
+  const toggleCamera = useCallback(async () => {
+    if (camTrackRef.current?.readyState === "live") {
+      camTrackRef.current.stop();
+      camTrackRef.current = null;
+      setLocalCamTrack(null);
+      setIsCamOn(false);
+    } else {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+        });
+        const track = stream.getVideoTracks()[0];
+        camTrackRef.current = track;
+        setLocalCamTrack(track);
+        setIsCamOn(true);
+        track.onended = () => {
+          camTrackRef.current = null;
+          setLocalCamTrack(null);
+          setIsCamOn(false);
+          syncAllSenders();
+        };
+      } catch (e) {
+        console.error("[VoiceMesh] camera failed", e);
+        return;
+      }
+    }
+    syncAllSenders();
+  }, [syncAllSenders]);
+
+  const toggleScreen = useCallback(async () => {
+    if (screenTrackRef.current?.readyState === "live") {
+      const oldId = screenTrackRef.current.id;
+      screenTrackRef.current.stop();
+      screenTrackRef.current = null;
+      setLocalScreenTrack(null);
+      setIsScreenOn(false);
+      syncAllSenders();
+      broadcast({
+        to: "*",
+        from: connIdRef.current,
+        userId,
+        name: displayName,
+        type: "screen",
+        active: false,
+        trackId: oldId,
+      });
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: false,
+      });
+      const track = stream.getVideoTracks()[0];
+      screenTrackRef.current = track;
+      setLocalScreenTrack(track);
+      setIsScreenOn(true);
+      track.onended = () => {
+        screenTrackRef.current = null;
+        setLocalScreenTrack(null);
+        setIsScreenOn(false);
+        syncAllSenders();
+        broadcast({
+          to: "*",
+          from: connIdRef.current,
+          userId,
+          name: displayName,
+          type: "screen",
+          active: false,
+          trackId: track.id,
+        });
+      };
+      syncAllSenders();
+      broadcast({
+        to: "*",
+        from: connIdRef.current,
+        userId,
+        name: displayName,
+        type: "screen",
+        active: true,
+        trackId: track.id,
+      });
+    } catch (e) {
+      console.error("[VoiceMesh] screen failed", e);
+    }
+  }, [broadcast, displayName, syncAllSenders, userId]);
+
+  // Останавливаем локальные треки при размонтировании
+  useEffect(() => {
+    return () => {
+      micTrackRef.current?.stop();
+      camTrackRef.current?.stop();
+      screenTrackRef.current?.stop();
+      micTrackRef.current = null;
+      camTrackRef.current = null;
+      screenTrackRef.current = null;
     };
   }, []);
 
-  const handleDisconnected = () => {
-    // Отключение при перемонтировании/размонтировании комнаты — не «выход»:
-    // иначе повторный mount успевал сбросить активный звонок в родителе.
-    if (mountedRef.current) onLeave();
+  // Индикатор речи (WebAudio-анализатор, без вывода в destination)
+  useEffect(() => {
+    const levelOf = (track: MediaStreamTrack | undefined) => {
+      if (!track || track.readyState !== "live" || track.enabled === false) return 0;
+      try {
+        if (!audioCtxRef.current) {
+          const Ctx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext })
+              .webkitAudioContext;
+          audioCtxRef.current = new Ctx();
+        }
+        const ctx = audioCtxRef.current;
+        if (ctx.state === "suspended") void ctx.resume();
+        let analyser = analyserCacheRef.current.get(track);
+        if (!analyser) {
+          const source = ctx.createMediaStreamSource(new MediaStream([track]));
+          analyser = ctx.createAnalyser();
+          analyser.fftSize = 512;
+          source.connect(analyser);
+          analyserCacheRef.current.set(track, analyser);
+        }
+        const data = new Uint8Array(analyser.fftSize);
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = (data[i] - 128) / 128;
+          sum += v * v;
+        }
+        return Math.sqrt(sum / data.length);
+      } catch {
+        return 0;
+      }
+    };
+
+    const id = setInterval(() => {
+      const next: Record<string, boolean> = {};
+      next.local = levelOf(micTrackRef.current ?? undefined) > 0.06;
+      peersRef.current.forEach((peer) => {
+        const track = peer.stream.getAudioTracks()[0];
+        next[peer.connId] = track ? levelOf(track) > 0.06 : false;
+      });
+      setSpeakingByConn((prev) =>
+        JSON.stringify(prev) === JSON.stringify(next) ? prev : next
+      );
+    }, 150);
+    return () => clearInterval(id);
+  }, []);
+
+  const value: VoiceMeshContextValue = {
+    ready,
+    peers,
+    localUserId: userId,
+    localName: displayName,
+    localMicTrack,
+    localCamTrack,
+    localScreenTrack,
+    isMicOn,
+    isCamOn,
+    isScreenOn,
+    micError,
+    speakingByConn,
+    setMicEnabled,
+    toggleCamera,
+    toggleScreen,
   };
 
-  useEffect(() => {
-    let active = true;
-    setError(null);
-    setToken(null);
-    setWsUrl(null);
-    (async () => {
-      try {
-        const params = new URLSearchParams({
-          room: roomName,
-          username: displayName,
-          identity: livekitIdentity,
-        });
-        const res = await fetch(`/api/livekit/token?${params.toString()}`);
-        const data = await res.json();
-        if (!res.ok)
-          throw new Error(data.error || "Ошибка получения токена LiveKit");
-        if (active) {
-          setToken(data.token);
-          setWsUrl(data.wsUrl);
-        }
-      } catch (e) {
-        if (active)
-          setError(e instanceof Error ? e.message : "Ошибка LiveKit");
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [roomName, displayName, userId]);
-
-  if (error) {
-    return (
-      <div className="flex-1 flex items-center justify-center bg-[#0b0c10] text-rose-400 text-sm p-6">
-        {error}
-      </div>
-    );
-  }
-
-  if (!token || !wsUrl) {
-    return (
-      <div className="flex-1 flex items-center justify-center bg-[#0b0c10] text-zinc-400 text-sm">
-        Подключение к голосовому каналу…
-      </div>
-    );
-  }
-
   return (
-    <LiveKitRoom
-      key={`${roomName}:${livekitIdentity}`}
-      token={token}
-      serverUrl={wsUrl}
-      connect={true}
-      audio={{
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      }}
-      video={false}
-      options={{ adaptiveStream: false, dynacast: false }}
-      connectOptions={{
-        autoSubscribe: true,
-        websocketTimeout: 30000,
-        peerConnectionTimeout: 30000,
-        maxRetries: 5,
-        // Принудительно через TURN-relay: обходит NAT и сети, где UDP
-        // заблокирован/режется провайдером (частая причина «у одного
-        // работает, у другого вечное Подключение…» в разных сетях).
-        rtcConfig: { iceTransportPolicy: "relay" },
-      }}
-      onError={(e) => {
-        console.error("[LiveKit] connection error", roomName, e);
-      }}
-      onConnected={() => {
-        console.info("[LiveKit] connected to room", roomName);
-      }}
-      onDisconnected={handleDisconnected}
-      style={{ display: "contents" }}
-    >
-      {children}
-    </LiveKitRoom>
+    <VoiceMeshContext.Provider value={value}>{children}</VoiceMeshContext.Provider>
   );
 }

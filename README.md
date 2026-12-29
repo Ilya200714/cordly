@@ -2,7 +2,9 @@
 
 Реальный многопользовательский клон Discord без своего backend-сервера:
 - **Auth + Postgres + Realtime:** Supabase (бесплатный тариф)
-- **Голосовые каналы:** LiveKit Cloud (serverless выдача токенов через `/api/livekit/token`)
+- **Голосовые каналы и DM-звонки:** WebRTC mesh напрямую между браузерами,
+  сигналинг (presence/SDP/ICE) — через Supabase Realtime. Внешний голосовой
+  провайдер не нужен: работает даже там, где провайдер блокирует `*.livekit.cloud`.
 - **Хостинг:** Vercel
 
 ## 1. Настройка Supabase
@@ -20,18 +22,17 @@
    - `anon public key` → `NEXT_PUBLIC_SUPABASE_ANON_KEY`
 4. (Для быстрого теста) **Authentication → Providers → Email** — можно отключить **Confirm email**, чтобы новые пользователи сразу входили без письма.
 
-## 2. Настройка LiveKit Cloud
-1. Создайте бесплатный проект на https://cloud.livekit.io
-2. Откройте **Settings → Keys** и создайте ключ. Скопируйте:
-   - `WebSocket URL` → `NEXT_PUBLIC_LIVEKIT_URL`
-   - `API Key` → `LIVEKIT_API_KEY`
-   - `API Secret` → `LIVEKIT_API_SECRET`
+## 2. Голос
+Ничего настраивать не нужно: голосовые каналы и DM-звонки работают через
+WebRTC mesh (сигналинг — Supabase Realtime, медиа — напрямую между
+браузерами через STUN/TURN). Переменные LiveKit в `.env.local` больше не
+требуются и не используются.
 
 ## 3. Локальный запуск
 ```bash
 cd cordly-app
 cp .env.example .env.local
-# Вставьте ключи из шагов 1 и 2 в .env.local
+# Вставьте ключи Supabase из шага 1 в .env.local
 npm install
 npm run dev
 ```
@@ -40,12 +41,10 @@ npm run dev
 ## 4. Деплой на Vercel
 1. Залейте папку `cordly-app` в GitHub-репозиторий.
 2. Зайдите на https://vercel.com → **Add New → Project** → выберите репозиторий.
-3. В **Environment Variables** добавьте все 5 переменных из `.env.example`:
+3. В **Environment Variables** добавьте переменные Supabase из `.env.example`:
    - `NEXT_PUBLIC_SUPABASE_URL`
    - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
-   - `LIVEKIT_API_KEY`
-   - `LIVEKIT_API_SECRET`
-   - `NEXT_PUBLIC_LIVEKIT_URL`
+   (старые LiveKit-переменные можно удалить — они больше не используются)
 4. Нажмите **Deploy**. После деплоя дайте друзьям **публичную ссылку проекта** (Production Domain вида `cordly.vercel.app`).
    ⚠️ Ссылка с `localhost:3000` у друга НЕ откроется (это адрес твоего компьютера). Также не используй preview-ссылки вида `cordly-xxx-git-...vercel.app` — на них может стоять Deployment Protection и друг увидит экран входа Vercel вместо Cordly.
    Рекомендуется также добавить переменную `NEXT_PUBLIC_APP_URL=https://твой-домен.vercel.app`, чтобы ссылки-приглашения всегда строились от публичного домена.

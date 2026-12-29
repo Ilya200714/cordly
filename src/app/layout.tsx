@@ -1,10 +1,9 @@
 import type { Metadata } from "next";
 import "./globals.css";
-import "@livekit/components-styles";
 
 export const metadata: Metadata = {
   title: "Cordly — Чат и голосовые каналы",
-  description: "Multi-user Discord clone powered by Supabase & LiveKit Cloud",
+  description: "Multi-user Discord clone powered by Supabase & WebRTC",
   manifest: "/manifest.json",
 };
 
