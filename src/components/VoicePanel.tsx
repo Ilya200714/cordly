@@ -162,6 +162,8 @@ interface VoiceMeshContextValue {
   setPeerGain: (connId: string, gain: number) => void;
   /** Для каких собеседников звук уже идёт через GainNode (элемент <audio> тогда замьючен) */
   gainActive: Record<string, boolean>;
+  /** Для каких собеседников звук доски уже идёт через свой GainNode */
+  sbGainActive: Record<string, boolean>;
   setMicEnabled: (on: boolean) => Promise<void>;
   toggleCamera: () => Promise<void>;
   toggleScreen: (quality?: ScreenQuality) => Promise<void>;
@@ -221,6 +223,14 @@ export function VoiceStage({
   const [screenQuality, setScreenQuality] = useState<ScreenQuality>("1080");
   const [showSoundboard, setShowSoundboard] = useState(false);
   const [showWatchPanel, setShowWatchPanel] = useState(false);
+  // Демо как в Discord: чужой экран не смотрим, пока не кликнем
+  const [watchingScreens, setWatchingScreens] = useState<
+    Record<string, boolean>
+  >({});
+  const [theaterScreenId, setTheaterScreenId] = useState<string | null>(null);
+  const [screenVolumes, setScreenVolumes] = useState<Record<string, number>>(
+    {}
+  );
   const [watchUrlInput, setWatchUrlInput] = useState("");
   const [watchUrl, setWatchUrl] = useState<string | null>(null);
   const watchUrlRef = useRef<string | null>(null);
@@ -477,6 +487,26 @@ export function VoiceStage({
     return tiles;
   }, [mesh, localScreenStream]);
 
+  // Театр закрываем, если экран закончился; применяем watching/громкость к <video>
+  useEffect(() => {
+    if (
+      theaterScreenId &&
+      !screenTiles.some((t) => t.id === theaterScreenId)
+    )
+      setTheaterScreenId(null);
+  }, [screenTiles, theaterScreenId]);
+  useEffect(() => {
+    containerRef.current
+      ?.querySelectorAll<HTMLVideoElement>("video[data-screen]")
+      .forEach((el) => {
+        const id = el.dataset.screen || "";
+        const watching = id !== "local" && !!watchingScreens[id];
+        el.muted = id === "local" || !watching;
+        el.volume = screenVolumes[id] ?? 1;
+        if (watching && el.paused) void el.play().catch(() => {});
+      });
+  }, [watchingScreens, screenVolumes, screenTiles, theaterScreenId]);
+
   // Синхронизация микрофона с пропсами (сайдбар/дефен)
   useEffect(() => {
     if (!mesh || !mesh.ready) return;
@@ -513,7 +543,10 @@ export function VoiceStage({
         const muted = deafened || !!mesh.mutedPeers[cid];
         const vol = mesh.peerVolume[cid] ?? 1;
         mesh.setPeerGain(cid, muted ? 0 : vol);
-        if (!isSb && mesh.gainActive[cid]) {
+        if (
+          (!isSb && mesh.gainActive[cid]) ||
+          (isSb && mesh.sbGainActive?.[cid])
+        ) {
           // Звук уже идёт через GainNode — элемент глушим, иначе будет двойной вывод
           el.muted = true;
         } else {
@@ -534,6 +567,7 @@ export function VoiceStage({
     mesh?.peerVolume,
     mesh?.mutedPeers,
     mesh?.gainActive,
+    mesh?.sbGainActive,
   ]);
 
   // Участники наружу (для сайдбара в серверном режиме)
@@ -696,38 +730,137 @@ export function VoiceStage({
         }`}
       >
         <div className={`grid ${gridCols} ${mini ? "gap-2" : "gap-4"} w-full mx-auto`}>
-          {screenTiles.map((st) => (
-            <div
-              key={`screen-${st.id}`}
-              className="relative aspect-video rounded-2xl overflow-hidden flex items-center justify-center border-2 border-indigo-500/60 bg-black"
-            >
-              <video
-                autoPlay
-                playsInline
-                muted={st.id === "local"}
-                className="w-full h-full object-contain bg-black"
-                ref={(el) => {
-                  if (el && el.srcObject !== st.stream) el.srcObject = st.stream;
+          {screenTiles.map((st) => {
+            const isLocalScreen = st.id === "local";
+            const watching =
+              isLocalScreen || !!watchingScreens[st.id];
+            const inTheater = theaterScreenId === st.id;
+            const goFullscreen = (e: React.MouseEvent) => {
+              e.stopPropagation();
+              const tile = e.currentTarget.closest(
+                "[data-screen-tile]"
+              ) as HTMLElement | null;
+              tile?.requestFullscreen?.().catch(() => {});
+            };
+            return (
+              <div
+                key={`screen-${st.id}`}
+                data-screen-tile
+                onClick={() => {
+                  if (!isLocalScreen)
+                    setWatchingScreens((prev) => ({
+                      ...prev,
+                      [st.id]: true,
+                    }));
+                  setTheaterScreenId(inTheater ? null : st.id);
                 }}
-              />
-              <button
-                onClick={(e) => {
-                  const tile = e.currentTarget.parentElement;
-                  if (tile && tile.requestFullscreen) {
-                    tile.requestFullscreen().catch(() => {});
-                  }
-                }}
-                title="На весь экран"
-                className="absolute right-3 top-3 px-2 py-1 rounded-lg bg-black/60 hover:bg-black/80 text-xs text-white"
+                title={
+                  isLocalScreen
+                    ? "Ваш экран — клик для увеличения"
+                    : watching
+                      ? "Клик — крупный план, ещё клик — обратно"
+                      : "Клик — смотреть экран"
+                }
+                className={`relative rounded-2xl overflow-hidden flex items-center justify-center border-2 bg-black cursor-pointer ${
+                  inTheater
+                    ? "col-span-full border-rose-500/70 aspect-video max-h-[62vh]"
+                    : "aspect-video border-indigo-500/60"
+                }`}
               >
-                ⛶
-              </button>
-              <div className="absolute left-3 bottom-3 px-2.5 py-1 rounded-lg bg-black/65 backdrop-blur text-xs font-medium text-white flex items-center gap-1.5">
-                <span className="text-rose-400">●</span>
-                <span>Экран: {st.name}</span>
+                <video
+                  data-screen={st.id}
+                  autoPlay
+                  playsInline
+                  muted={isLocalScreen || !watching}
+                  className={`w-full h-full object-contain bg-black ${
+                    !watching ? "blur-[3px] brightness-75" : ""
+                  }`}
+                  ref={(el) => {
+                    if (el && el.srcObject !== st.stream)
+                      el.srcObject = st.stream;
+                  }}
+                />
+                {!watching && !isLocalScreen && (
+                  <div className="absolute inset-0 bg-black/45 flex flex-col items-center justify-center gap-1.5 pointer-events-none">
+                    <span className="w-12 h-12 rounded-full bg-rose-500 flex items-center justify-center text-lg text-white shadow-lg shadow-rose-500/40">
+                      ▶
+                    </span>
+                    <span className="text-xs font-bold text-white">
+                      Смотреть экран
+                    </span>
+                    <span className="text-[10px] text-zinc-300">
+                      {st.name} показывает экран
+                    </span>
+                  </div>
+                )}
+                <div className="absolute left-3 bottom-3 px-2.5 py-1 rounded-lg bg-black/65 backdrop-blur text-xs font-medium text-white flex items-center gap-1.5 pointer-events-none">
+                  <span className="text-rose-400">●</span>
+                  <span>Экран: {st.name}</span>
+                  {watching && !isLocalScreen && (
+                    <span className="text-emerald-300 text-[10px] font-bold">
+                      вы смотрите
+                    </span>
+                  )}
+                </div>
+                {watching && !isLocalScreen && (
+                  <div
+                    className="absolute right-3 top-3 flex items-center gap-1.5"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div
+                      className="flex items-center gap-1.5 bg-black/70 backdrop-blur rounded-lg px-2 py-1.5"
+                      title="Громкость демки — только у вас"
+                    >
+                      <span className="text-xs">🔊</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={Math.round((screenVolumes[st.id] ?? 1) * 100)}
+                        onChange={(e) =>
+                          setScreenVolumes((prev) => ({
+                            ...prev,
+                            [st.id]: Number(e.target.value) / 100,
+                          }))
+                        }
+                        className="w-20 accent-rose-500 cursor-pointer"
+                      />
+                    </div>
+                    <button
+                      onClick={goFullscreen}
+                      title="На весь экран"
+                      className="px-2 py-1.5 rounded-lg bg-black/70 hover:bg-black/90 text-xs text-white transition"
+                    >
+                      ⛶
+                    </button>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setWatchingScreens((prev) => ({
+                          ...prev,
+                          [st.id]: false,
+                        }));
+                        setTheaterScreenId(null);
+                      }}
+                      title="Перестать смотреть"
+                      className="px-2 py-1.5 rounded-lg bg-black/70 hover:bg-rose-600/80 text-xs text-white transition"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                )}
+                {isLocalScreen && (
+                  <button
+                    onClick={goFullscreen}
+                    title="На весь экран"
+                    className="absolute right-3 top-3 px-2 py-1 rounded-lg bg-black/60 hover:bg-black/80 text-xs text-white"
+                  >
+                    ⛶
+                  </button>
+                )}
               </div>
-            </div>
-          ))}
+            );
+          })}
 
           {participants.map((p) => {
             const videoTrack = p.stream?.getVideoTracks()[0] ?? null;
@@ -783,8 +916,11 @@ export function VoiceStage({
                     data-conn-sb={p.connId}
                     className="hidden"
                     ref={(el) => {
-                      if (el && el.srcObject !== p.sbStream)
+                      if (!el) return;
+                      if (el.srcObject !== p.sbStream)
                         el.srcObject = p.sbStream;
+                      // autoPlay не всегда стартует, когда трек приходит позже
+                      if (el.paused) void el.play().catch(() => {});
                     }}
                   />
                 )}
@@ -1340,10 +1476,10 @@ export function VoiceConnection({
   const screenAudioTrackRef = useRef<MediaStreamTrack | null>(null);
   const sbDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const sbTrackRef = useRef<MediaStreamTrack | null>(null);
-
-  const [ready, setReady] = useState(false);
+  const [localMicTrack, setLocalMicTrack] =
+    useState<MediaStreamTrack | null>(null);
   const [peers, setPeers] = useState<PeerRuntime[]>([]);
-  const [localMicTrack, setLocalMicTrack] = useState<MediaStreamTrack | null>(null);
+  const [ready, setReady] = useState(false);
   const [localCamTrack, setLocalCamTrack] = useState<MediaStreamTrack | null>(null);
   const [localScreenTrack, setLocalScreenTrack] =
     useState<MediaStreamTrack | null>(null);
@@ -1371,6 +1507,16 @@ export function VoiceConnection({
   >(new Map());
   const effectiveGainRef = useRef<Record<string, number>>({});
   const [gainActive, setGainActive] = useState<Record<string, boolean>>({});
+  // Отдельный GainNode на звуковую доску: <audio>-элемент иногда не стартует
+  const sbGainNodesRef = useRef<
+    Map<
+      string,
+      { source: MediaStreamAudioSourceNode; gain: GainNode; trackId: string }
+    >
+  >(new Map());
+  const [sbGainActive, setSbGainActive] = useState<Record<string, boolean>>(
+    {}
+  );
 
   const setPeerVolume = useCallback((connId: string, volume: number) => {
     setPeerVolumeMap((prev) => ({ ...prev, [connId]: volume }));
@@ -1458,13 +1604,70 @@ export function VoiceConnection({
     (connId: string, gainValue: number) => {
       const clamped = Math.min(2, Math.max(0, gainValue));
       effectiveGainRef.current[connId] = clamped;
-      const node = gainNodesRef.current.get(connId);
       const ctx = audioCtxRef.current;
-      if (node && ctx) {
-        node.gain.gain.setTargetAtTime(clamped, ctx.currentTime, 0.03);
-      }
+      if (!ctx) return;
+      const node = gainNodesRef.current.get(connId);
+      if (node) node.gain.gain.setTargetAtTime(clamped, ctx.currentTime, 0.03);
+      // Громкость/мьют собеседника применяются и к его звуковой доске
+      const sbNode = sbGainNodesRef.current.get(connId);
+      if (sbNode)
+        sbNode.gain.gain.setTargetAtTime(clamped, ctx.currentTime, 0.03);
     },
     []
+  );
+
+  const disconnectSbGainNode = useCallback((connId: string) => {
+    const node = sbGainNodesRef.current.get(connId);
+    if (!node) return;
+    try {
+      node.source.disconnect();
+    } catch {}
+    try {
+      node.gain.disconnect();
+    } catch {}
+    sbGainNodesRef.current.delete(connId);
+    setSbGainActive((prev) => {
+      if (!prev[connId]) return prev;
+      const next = { ...prev };
+      delete next[connId];
+      return next;
+    });
+  }, []);
+
+  const ensureSbGainForTrack = useCallback(
+    (connId: string, track: MediaStreamTrack): boolean => {
+      const existing = sbGainNodesRef.current.get(connId);
+      if (existing && existing.trackId === track.id) return true;
+      if (existing) disconnectSbGainNode(connId);
+      try {
+        const ctx = getAudioCtx();
+        if (!ctx) return false;
+        const source = ctx.createMediaStreamSource(
+          new MediaStream([track])
+        );
+        const gain = ctx.createGain();
+        const initial = Math.min(
+          2,
+          Math.max(0, effectiveGainRef.current[connId] ?? 1)
+        );
+        gain.gain.setValueAtTime(initial, ctx.currentTime);
+        source.connect(gain);
+        gain.connect(ctx.destination);
+        sbGainNodesRef.current.set(connId, {
+          source,
+          gain,
+          trackId: track.id,
+        });
+        setSbGainActive((prev) =>
+          prev[connId] ? prev : { ...prev, [connId]: true }
+        );
+        return true;
+      } catch (e) {
+        console.warn("[VoiceMesh] sb gain node failed, fallback to <audio>", e);
+        return false;
+      }
+    },
+    [disconnectSbGainNode, getAudioCtx]
   );
 
   const refreshPeers = useCallback(() => {
@@ -1527,13 +1730,14 @@ export function VoiceConnection({
       peersRef.current.delete(connId);
       if (peer.disconnectTimer) clearTimeout(peer.disconnectTimer);
       disconnectGainNode(connId);
+      disconnectSbGainNode(connId);
       try {
         peer.pc.close();
       } catch {}
       [micTrackRef, camTrackRef, screenTrackRef].forEach(() => {});
       refreshPeers();
     },
-    [refreshPeers, disconnectGainNode]
+    [refreshPeers, disconnectGainNode, disconnectSbGainNode]
   );
 
   const createPeer = useCallback(
@@ -1606,6 +1810,16 @@ export function VoiceConnection({
             const node = gainNodesRef.current.get(remoteConnId);
             if (node && node.trackId === track.id) {
               disconnectGainNode(remoteConnId);
+            }
+          };
+        }
+        if (track.kind === "audio" && isSb) {
+          // Доска — своим GainNode: <audio>-элемент мог молчать
+          ensureSbGainForTrack(remoteConnId, track);
+          track.onended = () => {
+            const swnode = sbGainNodesRef.current.get(remoteConnId);
+            if (swnode && swnode.trackId === track.id) {
+              disconnectSbGainNode(remoteConnId);
             }
           };
         }
@@ -1696,6 +1910,8 @@ export function VoiceConnection({
       syncPeerSenders,
       ensureGainForTrack,
       disconnectGainNode,
+      ensureSbGainForTrack,
+      disconnectSbGainNode,
     ]
   );
 
@@ -1769,11 +1985,19 @@ export function VoiceConnection({
             }
           }
           if (payload.active && payload.audioTrackId) {
-            const atrack = peer.stream
+            let atrack = peer.stream
               .getTracks()
               .find((t) => t.id === payload.audioTrackId);
+            if (!atrack) {
+              // Могли ошибочно принять аудио экрана за доску — забираем оттуда
+              atrack = peer.sbStream
+                .getTracks()
+                .find((t) => t.id === payload.audioTrackId);
+              if (atrack) disconnectSbGainNode(payload.from);
+            }
             if (atrack) {
               peer.stream.removeTrack(atrack);
+              peer.sbStream.removeTrack(atrack);
               if (!peer.screenStream.getTracks().includes(atrack)) {
                 peer.screenStream.addTrack(atrack);
               }
@@ -1800,6 +2024,7 @@ export function VoiceConnection({
               if (!peer.sbStream.getTracks().includes(track)) {
                 peer.sbStream.addTrack(track);
               }
+              ensureSbGainForTrack(payload.from, track);
             }
           }
           refreshPeers();
@@ -1906,11 +2131,18 @@ export function VoiceConnection({
           if (!tid) return;
           const node = gainNodesRef.current.get(key);
           if (node && node.trackId === tid) disconnectGainNode(key);
-          const t = peer.stream.getTracks().find((x) => x.id === tid);
+          const snode = sbGainNodesRef.current.get(key);
+          if (snode && snode.trackId === tid && target !== peer.sbStream)
+            disconnectSbGainNode(key);
+          let t = peer.stream.getTracks().find((x) => x.id === tid);
+          if (!t)
+            t = peer.sbStream.getTracks().find((x) => x.id === tid);
           if (t && !target.getTracks().includes(t)) {
             peer.stream.removeTrack(t);
+            peer.sbStream.removeTrack(t);
             target.addTrack(t);
           }
+          if (target === peer.sbStream && t) ensureSbGainForTrack(key, t);
         };
         move(peer.sbTrackId, peer.sbStream);
         move(peer.screenAudioTrackId, peer.screenStream);
@@ -2155,6 +2387,7 @@ export function VoiceConnection({
     (kind: string) => {
       const ctx = getAudioCtx();
       if (!ctx) return;
+      if (ctx.state === "suspended") void ctx.resume().catch(() => {});
       if (!sbDestRef.current) {
         sbDestRef.current = ctx.createMediaStreamDestination();
         // Локальный мониторинг: ты тоже слышишь свои звуки доски
@@ -2164,17 +2397,19 @@ export function VoiceConnection({
         monitor.connect(ctx.destination);
         sbTrackRef.current =
           sbDestRef.current.stream.getAudioTracks()[0] ?? null;
-        syncAllSenders();
-        updatePresenceIds();
-        broadcast({
-          to: "*",
-          from: connIdRef.current,
-          userId,
-          name: displayName,
-          type: "sb",
-          trackId: sbTrackRef.current?.id,
-        });
       }
+      // Каждый клик: доска могла ещё не уйти новым собеседникам,
+      // а сигнал с id трека дошёл не ко всем — повторяем для надёжности
+      syncAllSenders();
+      updatePresenceIds();
+      broadcast({
+        to: "*",
+        from: connIdRef.current,
+        userId,
+        name: displayName,
+        type: "sb",
+        trackId: sbTrackRef.current?.id,
+      });
       if (sbDestRef.current) synthSoundboard(kind, ctx, sbDestRef.current);
     },
     [broadcast, displayName, getAudioCtx, syncAllSenders, updatePresenceIds, userId]
@@ -2306,6 +2541,7 @@ export function VoiceConnection({
     hiddenVideoPeers: hiddenVideoMap,
     setPeerGain,
     gainActive,
+    sbGainActive,
     setPeerVolume,
     setPeerMuted,
     setHiddenVideo,
