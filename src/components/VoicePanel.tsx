@@ -73,6 +73,7 @@ const ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
   { urls: "stun:stun.services.mozilla.com" },
+  { urls: "stun:stun.cloudflare.com:3478" },
   { urls: "stun:openrelay.metered.ca:3478" },
   {
     urls: "turn:openrelay.metered.ca:3478",
@@ -1999,6 +2000,22 @@ export function VoiceConnection({
     ]
   );
 
+  // Ждём конца сбора ICE-кандидатов, чтобы SDP сразу унёс их адреса:
+  // trickle-сообщения по broadcast могут теряться, а SDP — нет
+  const waitIceGathering = useCallback(async (pc: RTCPeerConnection) => {
+    if (pc.iceGatheringState === "complete") return;
+    await new Promise<void>((resolve) => {
+      const onCh = () => {
+        if (pc.iceGatheringState === "complete") {
+          pc.removeEventListener("icegatheringstatechange", onCh);
+          resolve();
+        }
+      };
+      pc.addEventListener("icegatheringstatechange", onCh);
+      setTimeout(resolve, 3000);
+    });
+  }, []);
+
   const initiateOffer = useCallback(
     async (peer: PeerRuntime, iceRestart = false) => {
       if (peer.makingOffer) return;
@@ -2009,6 +2026,7 @@ export function VoiceConnection({
           iceRestart ? { iceRestart: true } : undefined
         );
         await peer.pc.setLocalDescription(offer);
+        await waitIceGathering(peer.pc);
         broadcastTo(peer.connId, {
           type: "offer",
           description: peer.pc.localDescription ?? offer,
@@ -2019,7 +2037,7 @@ export function VoiceConnection({
         peer.makingOffer = false;
       }
     },
-    [broadcastTo, syncPeerSenders]
+    [broadcastTo, syncPeerSenders, waitIceGathering]
   );
 
   initiateOfferRef.current = initiateOffer;
@@ -2130,6 +2148,7 @@ export function VoiceConnection({
           await flushCandidates(peer);
           const answer = await peer.pc.createAnswer();
           await peer.pc.setLocalDescription(answer);
+          await waitIceGathering(peer.pc);
           broadcastTo(peer.connId, {
             type: "answer",
             description: peer.pc.localDescription ?? answer,
@@ -2152,7 +2171,7 @@ export function VoiceConnection({
         }
       }
     },
-    [broadcastTo, closePeer, createPeer, flushCandidates, refreshPeers, syncPeerSenders]
+    [broadcastTo, closePeer, createPeer, flushCandidates, refreshPeers, syncPeerSenders, waitIceGathering]
   );
 
   // Канал сигналинга: presence + broadcast через Supabase
@@ -2581,6 +2600,7 @@ export function VoiceConnection({
   // Страховка: если соединение висит в "new" (оффер не ушёл по гонкам событий),
   // назначенный предлагающий стартует его сам
   useEffect(() => {
+    const checkingSince = new Map<string, number>();
     const id = setInterval(() => {
       peersRef.current.forEach((peer) => {
         if (
@@ -2589,6 +2609,35 @@ export function VoiceConnection({
           !peer.makingOffer
         ) {
           void initiateOfferRef.current(peer);
+          return;
+        }
+        if (peer.makingOffer || peer.everConnected) {
+          checkingSince.delete(peer.connId);
+          return;
+        }
+        if (peer.pc.iceConnectionState === "checking") {
+          const nowTs = Date.now();
+          const since = checkingSince.get(peer.connId);
+          if (!since) {
+            checkingSince.set(peer.connId, nowTs);
+            return;
+          }
+          const elapsed = nowTs - since;
+          if (connIdRef.current >= peer.connId) return; // только предлагающий
+          if (!peer.pc.remoteDescription && elapsed > 12000) {
+            // Ответ потерян — пересылаем оффер
+            checkingSince.set(peer.connId, nowTs);
+            void initiateOfferRef.current(peer);
+          } else if (peer.pc.remoteDescription && elapsed > 25000) {
+            // Кандидаты не встречаются — полный ICE-рестарт
+            checkingSince.delete(peer.connId);
+            try {
+              peer.pc.restartIce();
+            } catch {}
+            void initiateOfferRef.current(peer, true);
+          }
+        } else {
+          checkingSince.delete(peer.connId);
         }
       });
     }, 3000);
