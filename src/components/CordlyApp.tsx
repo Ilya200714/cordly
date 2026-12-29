@@ -948,10 +948,14 @@ export function CordlyApp() {
                     }`}
                   >
                     <div
-                      className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 relative"
+                      className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 relative overflow-hidden"
                       style={{ background: p.avatar_color }}
                     >
-                      {p.display_name[0]?.toUpperCase()}
+                      {p.avatar_url ? (
+                        <img src={p.avatar_url} alt="" className="w-full h-full object-cover" />
+                      ) : (
+                        p.display_name[0]?.toUpperCase()
+                      )}
                       <span
                         className={`w-2.5 h-2.5 rounded-full absolute -right-0.5 -bottom-0.5 border-2 border-[#16171d] ${
                           STATUS_DOT[p.status] ?? "bg-emerald-400"
@@ -1353,10 +1357,14 @@ export function CordlyApp() {
                         >
                           <div className="flex items-center gap-3 min-w-0">
                             <div
-                              className="w-9 h-9 rounded-full flex items-center justify-center text-sm font-bold text-white shrink-0 relative"
+                              className="w-9 h-9 rounded-full flex items-center justify-center text-sm font-bold text-white shrink-0 relative overflow-hidden"
                               style={{ background: p.avatar_color }}
                             >
-                              {p.display_name[0]?.toUpperCase()}
+                              {p.avatar_url ? (
+                                <img src={p.avatar_url} alt="" className="w-full h-full object-cover" />
+                              ) : (
+                                p.display_name[0]?.toUpperCase()
+                              )}
                               <span
                                 className={`w-3 h-3 rounded-full absolute -right-0.5 -bottom-0.5 border-2 border-[#111216] ${
                                   STATUS_DOT[p.status] ?? "bg-emerald-400"
@@ -1401,10 +1409,14 @@ export function CordlyApp() {
                     return (
                       <div key={m.id} className="group flex gap-3 px-2.5 py-1.5 rounded-xl hover:bg-white/[0.04] relative">
                         <div
-                          className="w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm text-white shrink-0 mt-0.5"
+                          className="w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm text-white shrink-0 mt-0.5 overflow-hidden"
                           style={{ background: author?.avatar_color ?? "#6366f1" }}
                         >
-                          {(author?.display_name ?? "?")[0].toUpperCase()}
+                          {author?.avatar_url ? (
+                            <img src={author.avatar_url} alt="" className="w-full h-full object-cover" />
+                          ) : (
+                            (author?.display_name ?? "?")[0].toUpperCase()
+                          )}
                         </div>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-baseline gap-2">
@@ -1474,10 +1486,14 @@ export function CordlyApp() {
                       className="group flex gap-3 px-2.5 py-1.5 rounded-xl hover:bg-white/[0.04] relative transition"
                     >
                       <div
-                        className="w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm text-white shrink-0 mt-0.5"
+                        className="w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm text-white shrink-0 mt-0.5 overflow-hidden"
                         style={{ background: author?.avatar_color ?? "#6366f1" }}
                       >
-                        {(author?.display_name ?? "?")[0].toUpperCase()}
+                        {author?.avatar_url ? (
+                          <img src={author.avatar_url} alt="" className="w-full h-full object-cover" />
+                        ) : (
+                          (author?.display_name ?? "?")[0].toUpperCase()
+                        )}
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-baseline gap-2">
