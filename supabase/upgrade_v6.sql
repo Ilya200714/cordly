@@ -272,6 +272,15 @@ create policy "saved_own" on public.saved_items
 
 -- ---------- 9. RLS: существующие таблицы — новые права ----------
 
+-- Права на UPDATE: без них роль/ник/мут не сохранятся ("permission denied")
+grant update on table public.server_members to authenticated;
+grant select, insert, update, delete on table public.messages to authenticated;
+grant select, insert, update, delete on table public.direct_messages to authenticated;
+grant select, insert, update, delete on table public.servers to authenticated;
+grant select, insert, update, delete on table public.channels to authenticated;
+grant select, insert, update, delete on table public.profiles to authenticated;
+grant update on table public.server_roles to authenticated;
+
 -- Сервер можно редактировать владельцу или админу с manage_server
 -- (баннер, правила, лимиты инвайта)
 drop policy if exists "servers_update_owner" on public.servers;

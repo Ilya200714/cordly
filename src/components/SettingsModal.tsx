@@ -678,12 +678,6 @@ export function SettingsModal({
                   <kbd className="px-2 py-0.5 rounded bg-black/40 border border-white/10 text-xs">Esc</kbd>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-zinc-300">
-                    Push-to-talk (удерживать, если включён PTT в звонке)
-                  </span>
-                  <kbd className="px-2 py-0.5 rounded bg-black/40 border border-white/10 text-xs">Space</kbd>
-                </div>
-                <div className="flex justify-between">
                   <span className="text-zinc-300">Быстрый переход к каналу/другу</span>
                   <kbd className="px-2 py-0.5 rounded bg-black/40 border border-white/10 text-xs">Ctrl+K</kbd>
                 </div>

@@ -193,12 +193,7 @@ export function VoiceStage({
   } | null>(null);
   const [spotlightConnId, setSpotlightConnId] = useState<string | null>(null);
   const [screenQuality, setScreenQuality] = useState<ScreenQuality>("1080");
-  const [pttMode, setPttMode] = useState(
-    () =>
-      typeof window !== "undefined" &&
-      localStorage.getItem("cordly_ptt") === "on"
-  );
-  const [pttActive, setPttActive] = useState(false);
+  const [showScreenMenu, setShowScreenMenu] = useState(false);
   const [callStartedAt, setCallStartedAt] = useState<number | null>(null);
   const [nowTick, setNowTick] = useState(Date.now());
   const firstConnectedNotifiedRef = useRef(false);
@@ -241,41 +236,6 @@ export function VoiceStage({
       lock?.release().catch(() => {});
     };
   }, [mesh?.anyPeerConnected]);
-
-  // Push-to-talk: пробел удерживается (не в полях ввода)
-  useEffect(() => {
-    if (!pttMode) {
-      setPttActive(false);
-      return;
-    }
-    const isTypingTarget = () => {
-      const el = document.activeElement as HTMLElement | null;
-      if (!el) return false;
-      const tag = el.tagName;
-      return (
-        tag === "INPUT" ||
-        tag === "TEXTAREA" ||
-        tag === "SELECT" ||
-        el.isContentEditable
-      );
-    };
-    const down = (e: KeyboardEvent) => {
-      if (e.code === "Space" && !isTypingTarget()) {
-        e.preventDefault();
-        setPttActive(true);
-      }
-    };
-    const up = (e: KeyboardEvent) => {
-      if (e.code === "Space") setPttActive(false);
-    };
-    window.addEventListener("keydown", down);
-    window.addEventListener("keyup", up);
-    return () => {
-      window.removeEventListener("keydown", down);
-      window.removeEventListener("keyup", up);
-      setPttActive(false);
-    };
-  }, [pttMode]);
 
   const formatCallDuration = () => {
     if (!callStartedAt) return "";
@@ -353,25 +313,17 @@ export function VoiceStage({
     return tiles;
   }, [mesh, localScreenStream]);
 
-  // Синхронизация микрофона с пропсами (сайдбар/дефен) + push-to-talk
+  // Синхронизация микрофона с пропсами (сайдбар/дефен)
   useEffect(() => {
     if (!mesh || !mesh.ready) return;
-    const desired = !deafened && !micMuted && (!pttMode || pttActive);
+    const desired = !deafened && !micMuted;
     if (desired && (!mesh.isMicOn || !mesh.localMicTrack)) {
       void mesh.setMicEnabled(true);
     } else if (!desired && mesh.isMicOn) {
       void mesh.setMicEnabled(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    mesh?.ready,
-    deafened,
-    micMuted,
-    mesh?.isMicOn,
-    mesh?.localMicTrack,
-    pttMode,
-    pttActive,
-  ]);
+  }, [mesh?.ready, deafened, micMuted, mesh?.isMicOn, mesh?.localMicTrack]);
 
   // Видеозвонок в ЛС: камеру включаем сами один раз при входе
   useEffect(() => {
@@ -459,7 +411,6 @@ export function VoiceStage({
   }
 
   const toggleMic = () => {
-    if (pttMode) return; // в PTT микрофоном управляет удержание пробела/кнопки
     if (deafened) {
       sounds.undeafen();
       setDeafened(false);
@@ -478,9 +429,20 @@ export function VoiceStage({
   };
 
   const toggleScreen = () => {
-    if (mesh.isScreenOn) sounds.screenShareStop();
-    else sounds.screenShareStart();
-    void mesh.toggleScreen(screenQuality);
+    if (mesh.isScreenOn) {
+      sounds.screenShareStop();
+      void mesh.toggleScreen(screenQuality);
+    } else {
+      // Качество выбирается в момент включения демки (меню у кнопки)
+      setShowScreenMenu((v) => !v);
+    }
+  };
+
+  const startScreenWithQuality = (q: ScreenQuality) => {
+    setScreenQuality(q);
+    setShowScreenMenu(false);
+    sounds.screenShareStart();
+    void mesh.toggleScreen(q);
   };
 
   const menuPeer = userMenu
@@ -510,7 +472,7 @@ export function VoiceStage({
         (mesh.micError ||
           !mesh.ready ||
           participants.length <= 1 ||
-          (!deafened && !micMuted && !mesh.isMicOn && (!pttMode || !pttActive))) && (
+          (!deafened && !micMuted && !mesh.isMicOn)) && (
         <div className="shrink-0 px-4 pt-3 flex justify-center">
           <div className="max-w-3xl w-full rounded-xl border border-amber-400/25 bg-amber-500/10 text-amber-200 text-xs leading-relaxed px-3.5 py-2.5 text-center">
             {mesh.micError ? (
@@ -901,54 +863,61 @@ export function VoiceStage({
         </>
       )}
 
+      {showScreenMenu && !mesh.isScreenOn && (
+        <>
+          <div
+            className="absolute inset-0 z-40"
+            onClick={() => setShowScreenMenu(false)}
+          />
+          <div className="absolute bottom-24 right-4 z-50 w-64 max-w-[90%] rounded-2xl bg-[#111214] border border-white/10 shadow-2xl p-2 text-sm text-zinc-200">
+            <div className="px-2 py-1.5 text-[10px] font-bold uppercase tracking-wider text-zinc-500">
+              🖥 Качество демонстрации экрана
+            </div>
+            {[
+              { q: "720" as ScreenQuality, label: "720p", desc: "1280×720 · меньше трафик, для слабого интернета" },
+              { q: "1080" as ScreenQuality, label: "1080p", desc: "1920×1080 · Full HD, баланс качества и скорости" },
+              { q: "fps" as ScreenQuality, label: "1080p · 60 fps", desc: "Плавно для игр и видео, нужен хороший интернет" },
+            ].map((opt) => (
+              <button
+                key={opt.q}
+                onClick={() => startScreenWithQuality(opt.q)}
+                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left transition ${
+                  screenQuality === opt.q
+                    ? "bg-emerald-500/15 text-white"
+                    : "hover:bg-white/[0.07]"
+                }`}
+              >
+                <span className="flex-1 min-w-0">
+                  <span className="block font-semibold text-sm">{opt.label}</span>
+                  <span className="block text-[11px] text-zinc-500">{opt.desc}</span>
+                </span>
+                {screenQuality === opt.q && (
+                  <span className="text-emerald-300 text-xs shrink-0">✓</span>
+                )}
+              </button>
+            ))}
+            <button
+              onClick={() => setShowScreenMenu(false)}
+              className="w-full mt-1 px-2.5 py-2 rounded-xl text-rose-300 hover:bg-rose-500/15 text-xs font-semibold transition"
+            >
+              Отмена
+            </button>
+          </div>
+        </>
+      )}
+
       <div className={`shrink-0 flex justify-center px-4 ${dmCall ? "pb-4" : "pb-6"}`}>
         <div className="flex flex-wrap items-center justify-center gap-2 bg-[#1c1d24]/95 backdrop-blur-xl border border-white/10 rounded-2xl px-3 py-2 shadow-2xl max-w-full">
           <button
             onClick={toggleMic}
-            onPointerDown={() => {
-              if (pttMode) setPttActive(true);
-            }}
-            onPointerUp={() => {
-              if (pttMode) setPttActive(false);
-            }}
-            onPointerLeave={() => {
-              if (pttMode) setPttActive(false);
-            }}
-            title={
-              pttMode
-                ? "PTT: удерживай пробел или эту кнопку, чтобы говорить"
-                : mesh.isMicOn
-                ? "Выключить микрофон"
-                : "Включить микрофон"
-            }
-            className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg transition select-none ${
+            title={mesh.isMicOn ? "Выключить микрофон" : "Включить микрофон"}
+            className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg transition ${
               mesh.isMicOn
                 ? "bg-white/[0.08] hover:bg-white/[0.15] text-white"
                 : "bg-rose-500/20 text-rose-400 hover:bg-rose-500/30"
-            } ${pttMode && pttActive ? "ring-2 ring-emerald-400" : ""}`}
-          >
-            {mesh.isMicOn ? "🎤" : "🔇"}
-          </button>
-
-          <button
-            onClick={() => {
-              const next = !pttMode;
-              setPttMode(next);
-              localStorage.setItem("cordly_ptt", next ? "on" : "off");
-              if (!next) setPttActive(false);
-            }}
-            title={
-              pttMode
-                ? "Push-to-talk включён: микрофон работает только при удержании пробела. Нажми, чтобы выключить"
-                : "Включить push-to-talk (говорить только при удержании пробела)"
-            }
-            className={`h-11 px-2.5 rounded-xl flex items-center justify-center text-xs font-bold transition ${
-              pttMode
-                ? "bg-emerald-500/25 text-emerald-300"
-                : "bg-white/[0.08] hover:bg-white/[0.15] text-zinc-300"
             }`}
           >
-            PTT
+            {mesh.isMicOn ? "🎤" : "🔇"}
           </button>
 
           <button
@@ -985,22 +954,9 @@ export function VoiceStage({
             📷
           </button>
 
-          {!mesh.isScreenOn && (
-            <select
-              value={screenQuality}
-              onChange={(e) => setScreenQuality(e.target.value as ScreenQuality)}
-              title="Качество демонстрации экрана"
-              className="h-11 rounded-xl bg-white/[0.08] hover:bg-white/[0.15] text-zinc-200 text-xs font-semibold px-1.5 outline-none [&>option]:bg-[#1c1d24]"
-            >
-              <option value="720">720p</option>
-              <option value="1080">1080p</option>
-              <option value="fps">1080p 60fps</option>
-            </select>
-          )}
-
           <button
             onClick={toggleScreen}
-            title="Демонстрация экрана"
+            title="Демонстрация экрана (выбрать качество)"
             className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg transition ${
               mesh.isScreenOn
                 ? "bg-emerald-500/25 text-emerald-300"

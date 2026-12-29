@@ -5476,7 +5476,11 @@ export function CordlyApp() {
                       >
                       <button
                         onClick={() => {
-                          if (p.id !== session.user.id) {
+                          if (mode === "server") {
+                            // Участники сервера: клик открывает профиль с баннером,
+                            // а не прыгает автоматически в ЛС (ЛС — кнопкой внутри профиля)
+                            openPopout(p.id);
+                          } else if (p.id !== session.user.id) {
                             setMode("dm");
                             setViewSaved(false);
                             setActiveDmUserId(p.id);
