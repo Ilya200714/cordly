@@ -6,6 +6,7 @@ import { supabase } from "@/lib/supabase";
 import type {
   Channel,
   DirectMessage,
+  Friendship,
   Message,
   Profile,
   ReactionsMap,
@@ -94,6 +95,7 @@ export function CordlyApp() {
   const [channels, setChannels] = useState<Channel[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [dms, setDms] = useState<DirectMessage[]>([]);
+  const [friendships, setFriendships] = useState<Friendship[]>([]);
 
   // Mode: server vs DM vs Friends home (default to DM/Friends on login)
   const [mode, setMode] = useState<"server" | "dm">("dm");
@@ -201,6 +203,7 @@ export function CordlyApp() {
       setChannels([]);
       setMessages([]);
       setDms([]);
+      setFriendships([]);
       return;
     }
 
@@ -208,16 +211,28 @@ export function CordlyApp() {
       const myProf = await ensureProfile(session);
       if (myProf) setMe(myProf);
 
-      const [{ data: allProfiles, error: pErr }, { data: srvList, error: sErr }] =
-        await Promise.all([
-          supabase.from("profiles").select("*").order("display_name"),
-          supabase.from("servers").select("*").order("created_at"),
-        ]);
+      const myId = session.user.id;
+      const [
+        { data: allProfiles, error: pErr },
+        { data: srvList, error: sErr },
+        { data: friendRows, error: fErr },
+      ] = await Promise.all([
+        supabase.from("profiles").select("*").order("display_name"),
+        supabase.from("servers").select("*").order("created_at"),
+        supabase
+          .from("friendships")
+          .select("*")
+          .or(`requester_id.eq.${myId},addressee_id.eq.${myId}`),
+      ]);
 
       if (pErr) notify(`Ошибка профилей: ${pErr.message}`);
       if (sErr) notify(`Ошибка серверов: ${sErr.message}`);
+      if (fErr) {
+        notify(`Друзья недоступны (выполните supabase/upgrade_v4.sql): ${fErr.message}`);
+      }
 
       if (allProfiles) setProfiles(allProfiles as Profile[]);
+      if (friendRows) setFriendships(friendRows as Friendship[]);
       if (srvList && srvList.length > 0) {
         const list = srvList as Server[];
         setServers(list);
@@ -440,6 +455,48 @@ export function CordlyApp() {
       supabase.removeChannel(sub);
     };
   }, [session, mode, activeDmUserId]);
+
+  // 5b. Friendships realtime (заявки приходят/принимаются без перезагрузки)
+  useEffect(() => {
+    if (!session?.user) return;
+    const myId = session.user.id;
+    const sub = supabase
+      .channel(`friendships:${myId}`)
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "friendships" },
+        (p) => {
+          const row = p.new as Friendship;
+          if (row.requester_id !== myId && row.addressee_id !== myId) return;
+          setFriendships((prev) =>
+            prev.some((f) => f.id === row.id) ? prev : [...prev, row]
+          );
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "friendships" },
+        (p) => {
+          const row = p.new as Friendship;
+          setFriendships((prev) =>
+            prev.map((f) => (f.id === row.id ? row : f))
+          );
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "DELETE", schema: "public", table: "friendships" },
+        (p) => {
+          const oldId = (p.old as { id: string }).id;
+          setFriendships((prev) => prev.filter((f) => f.id !== oldId));
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(sub);
+    };
+  }, [session]);
 
   // 6. Realtime servers & channels
   useEffect(() => {
@@ -917,12 +974,123 @@ export function CordlyApp() {
     }
   };
 
-  const copyInviteLink = () => {
-    if (!activeServer) return;
+  // Публичный адрес сайта: NEXT_PUBLIC_APP_URL (Vercel) или текущий origin.
+  // С localhost ссылка другу не подойдёт — он откроет свой компьютер, а не твой.
+  const getPublicOrigin = () => {
+    const configured = process.env.NEXT_PUBLIC_APP_URL?.trim().replace(/\/+$/, "");
+    if (configured) return configured;
+    return typeof window !== "undefined" ? window.location.origin : "";
+  };
+
+  const getInviteUrl = () => {
+    if (!activeServer) return "";
     const code = activeServer.invite_code || activeServer.id.slice(0, 8);
-    const url = `${window.location.origin}/?invite=${code}`;
-    navigator.clipboard.writeText(url);
-    notify("Ссылка-приглашение скопирована!", "ok");
+    return `${getPublicOrigin()}/?invite=${code}`;
+  };
+
+  const copyInviteLink = async () => {
+    if (!activeServer) return;
+    const origin = getPublicOrigin();
+    if (origin.includes("localhost") || origin.includes("127.0.0.1")) {
+      notify(
+        "Сейчас открыт localhost — такая ссылка у друга не загрузится. Открой Cordly по публичному адресу (Vercel: твой-домен.vercel.app) и скопируй ссылку оттуда."
+      );
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(getInviteUrl());
+      notify("Ссылка-приглашение скопирована!", "ok");
+    } catch {
+      notify(`Не удалось скопировать. Ссылка: ${getInviteUrl()}`);
+    }
+  };
+
+  const friendshipWith = (otherId: string) =>
+    friendships.find(
+      (f) =>
+        (f.requester_id === session?.user.id && f.addressee_id === otherId) ||
+        (f.addressee_id === session?.user.id && f.requester_id === otherId)
+    );
+
+  const removeFriendship = async (friendshipId: string) => {
+    if (!session?.user) return;
+    const prev = friendships;
+    setFriendships((cur) => cur.filter((f) => f.id !== friendshipId));
+    const { error } = await supabase
+      .from("friendships")
+      .delete()
+      .eq("id", friendshipId);
+    if (error) {
+      setFriendships(prev);
+      notify(`Не удалось удалить: ${error.message}`);
+    }
+  };
+
+  const respondFriendRequest = async (friendshipId: string, accept: boolean) => {
+    if (!session?.user) return;
+    if (!accept) {
+      await removeFriendship(friendshipId);
+      notify("Заявка отклонена", "ok");
+      return;
+    }
+    const prev = friendships;
+    setFriendships((cur) =>
+      cur.map((f) => (f.id === friendshipId ? { ...f, status: "accepted" as const } : f))
+    );
+    const { data, error } = await supabase
+      .from("friendships")
+      .update({ status: "accepted" })
+      .eq("id", friendshipId)
+      .eq("addressee_id", session.user.id)
+      .select()
+      .single();
+    if (error) {
+      setFriendships(prev);
+      notify(`Не удалось принять заявку: ${error.message}`);
+    } else if (data) {
+      setFriendships((cur) =>
+        cur.map((f) => (f.id === friendshipId ? (data as Friendship) : f))
+      );
+      notify("Теперь вы друзья!", "ok");
+      setFriendsTab("all");
+    }
+  };
+
+  const sendFriendRequest = async (otherId: string) => {
+    if (!session?.user || otherId === session.user.id) return;
+    const existing = friendshipWith(otherId);
+    if (existing?.status === "accepted") {
+      notify("Этот пользователь уже у тебя в друзьях", "ok");
+      return;
+    }
+    if (existing?.requester_id === session.user.id) {
+      notify("Заявка уже отправлена — жди, пока примут", "ok");
+      return;
+    }
+    if (existing) {
+      // Пользователь сам прислал заявку — просто принимаем её
+      await respondFriendRequest(existing.id, true);
+      return;
+    }
+    const { data, error } = await supabase
+      .from("friendships")
+      .insert({
+        requester_id: session.user.id,
+        addressee_id: otherId,
+        status: "pending",
+      })
+      .select()
+      .single();
+    if (error) {
+      notify(`Не удалось отправить заявку (выполните upgrade_v4.sql): ${error.message}`);
+      return;
+    }
+    if (data) {
+      setFriendships((prev) =>
+        prev.some((f) => f.id === data.id) ? prev : [...prev, data as Friendship]
+      );
+    }
+    notify("Заявка в друзья отправлена!", "ok");
   };
 
   const openProfile = () => {
@@ -1082,6 +1250,20 @@ export function CordlyApp() {
 
   const getProfile = (id: string) => profiles.find((p) => p.id === id);
 
+  // Настоящие друзья = только принятые заявки (а НЕ все зарегистрированные)
+  const myUserId = session.user.id;
+  const friendIds = new Set(
+    friendships
+      .filter((f) => f.status === "accepted")
+      .map((f) => (f.requester_id === myUserId ? f.addressee_id : f.requester_id))
+  );
+  const incomingRequests = friendships.filter(
+    (f) => f.status === "pending" && f.addressee_id === myUserId
+  );
+  const outgoingRequests = friendships.filter(
+    (f) => f.status === "pending" && f.requester_id === myUserId
+  );
+
   const bgMain = dark ? "bg-[#111216] text-zinc-100" : "bg-white text-zinc-900";
   const bgSide = dark ? "bg-[#16171d]" : "bg-zinc-100";
   const bgRail = dark ? "bg-[#0d0e12]" : "bg-zinc-200";
@@ -1200,8 +1382,15 @@ export function CordlyApp() {
         <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-4">
           {mode === "dm" ? (
             <div className="space-y-1">
+              {profiles.filter(
+                (p) => p.id !== session.user.id && friendIds.has(p.id)
+              ).length === 0 && (
+                <div className="px-2.5 py-3 text-xs text-zinc-500 leading-relaxed">
+                  Пока нет друзей. Открой «Друзья» → «Добавить в друзья» и отправь заявку по имени пользователя.
+                </div>
+              )}
               {profiles
-                .filter((p) => p.id !== session.user.id)
+                .filter((p) => p.id !== session.user.id && friendIds.has(p.id))
                 .map((p) => (
                   <button
                     key={p.id}
@@ -1554,7 +1743,7 @@ export function CordlyApp() {
                       friendsTab === "pending" ? "bg-white/15 text-white" : "text-zinc-400 hover:bg-white/[0.06]"
                     }`}
                   >
-                    Ожидание
+                    Ожидание{incomingRequests.length > 0 ? ` (${incomingRequests.length})` : ""}
                   </button>
                   <button
                     onClick={() => setFriendsTab("add")}
@@ -1573,39 +1762,204 @@ export function CordlyApp() {
                     <div className="max-w-lg">
                       <h3 className="text-base font-bold uppercase mb-1">Добавить в друзья</h3>
                       <p className="text-xs text-zinc-400 mb-4">
-                        Найдите пользователя по имени и начните переписку.
+                        Введите имя или username. Человек получит заявку во вкладку
+                        «Ожидание» и сам решит, принять её или нет. Автоматически
+                        друзья не добавляются.
                       </p>
-                      <div className="flex gap-2">
-                        <input
-                          value={friendSearch}
-                          onChange={(e) => setFriendSearch(e.target.value)}
-                          placeholder="Введите имя пользователя…"
-                          className="flex-1 px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none focus:border-indigo-500"
-                        />
-                        <button
-                          onClick={() => {
-                            const found = profiles.find(
+                      <input
+                        value={friendSearch}
+                        onChange={(e) => setFriendSearch(e.target.value)}
+                        placeholder="Имя пользователя или username…"
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none focus:border-indigo-500"
+                      />
+                      {friendSearch.trim() ? (
+                        (() => {
+                          const q = friendSearch.trim().toLowerCase();
+                          const matches = profiles
+                            .filter(
                               (p) =>
-                                p.id !== session.user.id &&
-                                (p.display_name.toLowerCase() === friendSearch.trim().toLowerCase() ||
-                                  p.username.toLowerCase() === friendSearch.trim().toLowerCase())
+                                p.id !== myUserId &&
+                                (p.display_name.toLowerCase().includes(q) ||
+                                  p.username.toLowerCase().includes(q))
+                            )
+                            .slice(0, 10);
+                          if (matches.length === 0) {
+                            return (
+                              <div className="mt-4 text-sm text-zinc-500">
+                                Пользователи не найдены. Проверь написание имени.
+                              </div>
                             );
-                            if (found) {
-                              setActiveDmUserId(found.id);
-                              notify(`Открыт диалог с ${found.display_name}`, "ok");
-                            } else {
-                              notify("Пользователь с таким именем не найден");
-                            }
-                          }}
-                          className="px-4 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-xs font-semibold text-white"
-                        >
-                          Написать
-                        </button>
-                      </div>
+                          }
+                          return (
+                            <div className="mt-4 space-y-2">
+                              {matches.map((p) => {
+                                const rel = friendshipWith(p.id);
+                                return (
+                                  <div
+                                    key={p.id}
+                                    className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-white/[0.03] border border-white/[0.06]"
+                                  >
+                                    <div className="flex items-center gap-3 min-w-0">
+                                      <div
+                                        className="w-9 h-9 rounded-full flex items-center justify-center text-sm font-bold text-white shrink-0 overflow-hidden"
+                                        style={{ background: p.avatar_color }}
+                                      >
+                                        {p.avatar_url ? (
+                                          <img src={p.avatar_url} alt="" className="w-full h-full object-cover" />
+                                        ) : (
+                                          p.display_name[0]?.toUpperCase()
+                                        )}
+                                      </div>
+                                      <div className="min-w-0">
+                                        <div className="font-semibold text-sm truncate">{p.display_name}</div>
+                                        <div className="text-xs text-zinc-500 truncate">@{p.username}</div>
+                                      </div>
+                                    </div>
+                                    {rel?.status === "accepted" ? (
+                                      <span className="text-xs font-semibold text-emerald-400 shrink-0">✓ В друзьях</span>
+                                    ) : rel ? (
+                                      rel.requester_id === myUserId ? (
+                                        <button
+                                          onClick={() => removeFriendship(rel.id)}
+                                          title="Отменить заявку"
+                                          className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-white/[0.07] hover:bg-rose-500/20 hover:text-rose-300 text-zinc-300 shrink-0 transition"
+                                        >
+                                          Заявка отправлена
+                                        </button>
+                                      ) : (
+                                        <button
+                                          onClick={() => respondFriendRequest(rel.id, true)}
+                                          className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-white shrink-0"
+                                        >
+                                          Принять заявку
+                                        </button>
+                                      )
+                                    ) : (
+                                      <button
+                                        onClick={() => sendFriendRequest(p.id)}
+                                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-500 hover:bg-indigo-400 text-white shrink-0"
+                                      >
+                                        Добавить в друзья
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          );
+                        })()
+                      ) : (
+                        <div className="mt-4 text-sm text-zinc-500">
+                          Начни вводить имя — здесь появятся найденные пользователи.
+                        </div>
+                      )}
                     </div>
                   ) : friendsTab === "pending" ? (
-                    <div className="text-sm text-zinc-400 py-10 text-center">
-                      Входящих запросов в друзья пока нет.
+                    <div className="max-w-lg space-y-6">
+                      <div>
+                        <div className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-2">
+                          Входящие — {incomingRequests.length}
+                        </div>
+                        {incomingRequests.length === 0 ? (
+                          <div className="text-sm text-zinc-500 py-4 text-center">
+                            Входящих запросов в друзья пока нет.
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {incomingRequests.map((f) => {
+                              const p = getProfile(f.requester_id);
+                              if (!p) return null;
+                              return (
+                                <div
+                                  key={f.id}
+                                  className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-white/[0.03] border border-white/[0.06]"
+                                >
+                                  <div className="flex items-center gap-3 min-w-0">
+                                    <div
+                                      className="w-9 h-9 rounded-full flex items-center justify-center text-sm font-bold text-white shrink-0 overflow-hidden"
+                                      style={{ background: p.avatar_color }}
+                                    >
+                                      {p.avatar_url ? (
+                                        <img src={p.avatar_url} alt="" className="w-full h-full object-cover" />
+                                      ) : (
+                                        p.display_name[0]?.toUpperCase()
+                                      )}
+                                    </div>
+                                    <div className="min-w-0">
+                                      <div className="font-semibold text-sm truncate">{p.display_name}</div>
+                                      <div className="text-xs text-zinc-500 truncate">хочет добавиться в друзья</div>
+                                    </div>
+                                  </div>
+                                  <div className="flex gap-1.5 shrink-0">
+                                    <button
+                                      onClick={() => respondFriendRequest(f.id, true)}
+                                      title="Принять"
+                                      className="w-8 h-8 rounded-lg bg-emerald-500/20 hover:bg-emerald-500 text-emerald-300 hover:text-white font-bold transition"
+                                    >
+                                      ✓
+                                    </button>
+                                    <button
+                                      onClick={() => respondFriendRequest(f.id, false)}
+                                      title="Отклонить"
+                                      className="w-8 h-8 rounded-lg bg-rose-500/15 hover:bg-rose-500 text-rose-300 hover:text-white font-bold transition"
+                                    >
+                                      ✕
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <div className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-2">
+                          Исходящие — {outgoingRequests.length}
+                        </div>
+                        {outgoingRequests.length === 0 ? (
+                          <div className="text-sm text-zinc-500 py-4 text-center">
+                            Ты ещё никому не отправлял заявки.
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {outgoingRequests.map((f) => {
+                              const p = getProfile(f.addressee_id);
+                              if (!p) return null;
+                              return (
+                                <div
+                                  key={f.id}
+                                  className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-white/[0.03] border border-white/[0.06]"
+                                >
+                                  <div className="flex items-center gap-3 min-w-0">
+                                    <div
+                                      className="w-9 h-9 rounded-full flex items-center justify-center text-sm font-bold text-white shrink-0 overflow-hidden"
+                                      style={{ background: p.avatar_color }}
+                                    >
+                                      {p.avatar_url ? (
+                                        <img src={p.avatar_url} alt="" className="w-full h-full object-cover" />
+                                      ) : (
+                                        p.display_name[0]?.toUpperCase()
+                                      )}
+                                    </div>
+                                    <div className="min-w-0">
+                                      <div className="font-semibold text-sm truncate">{p.display_name}</div>
+                                      <div className="text-xs text-zinc-500 truncate">ждёт ответа…</div>
+                                    </div>
+                                  </div>
+                                  <button
+                                    onClick={() => removeFriendship(f.id)}
+                                    title="Отменить заявку"
+                                    className="w-8 h-8 rounded-lg bg-white/[0.07] hover:bg-rose-500/20 hover:text-rose-300 text-zinc-300 font-bold shrink-0 transition"
+                                  >
+                                    ✕
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   ) : (
                     <>
@@ -1620,7 +1974,7 @@ export function CordlyApp() {
                     {friendsTab === "online" ? "В сети" : "Все"} —{" "}
                     {
                       profiles.filter((p) => {
-                        if (p.id === session.user.id) return false;
+                        if (p.id === session.user.id || !friendIds.has(p.id)) return false;
                         if (friendsTab === "online" && p.status === "invisible") return false;
                         return p.display_name.toLowerCase().includes(friendSearch.toLowerCase());
                       }).length
@@ -1630,7 +1984,7 @@ export function CordlyApp() {
                   <div className="divide-y divide-white/[0.06]">
                     {profiles
                       .filter((p) => {
-                        if (p.id === session.user.id) return false;
+                        if (p.id === session.user.id || !friendIds.has(p.id)) return false;
                         if (friendsTab === "online" && p.status === "invisible") return false;
                         return p.display_name.toLowerCase().includes(friendSearch.toLowerCase());
                       })
@@ -1662,16 +2016,47 @@ export function CordlyApp() {
                               </div>
                             </div>
                           </div>
-                          <button
-                            onClick={() => setActiveDmUserId(p.id)}
-                            title="Написать сообщение"
-                            className="w-9 h-9 rounded-full bg-white/[0.06] hover:bg-indigo-500 text-zinc-300 hover:text-white flex items-center justify-center transition"
-                          >
-                            💬
-                          </button>
+                          <div className="flex gap-1.5 shrink-0">
+                            <button
+                              onClick={() => setActiveDmUserId(p.id)}
+                              title="Написать сообщение"
+                              className="w-9 h-9 rounded-full bg-white/[0.06] hover:bg-indigo-500 text-zinc-300 hover:text-white flex items-center justify-center transition"
+                            >
+                              💬
+                            </button>
+                            <button
+                              onClick={() => {
+                                const rel = friendshipWith(p.id);
+                                if (rel) removeFriendship(rel.id);
+                              }}
+                              title="Удалить из друзей"
+                              className="w-9 h-9 rounded-full bg-white/[0.06] hover:bg-rose-500/25 text-zinc-400 hover:text-rose-300 flex items-center justify-center transition"
+                            >
+                              ✕
+                            </button>
+                          </div>
                         </div>
                       ))}
                   </div>
+                  {profiles.filter(
+                    (p) =>
+                      p.id !== session.user.id &&
+                      friendIds.has(p.id) &&
+                      !(friendsTab === "online" && p.status === "invisible")
+                  ).length === 0 && (
+                    <div className="text-sm text-zinc-500 py-8 text-center leading-relaxed">
+                      {friendIds.size === 0 ? (
+                        <>
+                          У тебя пока нет друзей — это нормально: друзья больше не
+                          появляются автоматически.
+                          <br />
+                          Нажми «Добавить в друзья», найди человека по имени и отправь заявку.
+                        </>
+                      ) : (
+                        "Никто из друзей сейчас не в сети."
+                      )}
+                    </div>
+                  )}
                     </>
                   )}
                 </div>
@@ -2019,7 +2404,7 @@ export function CordlyApp() {
             <div className="flex gap-2">
               <input
                 readOnly
-                value={`${typeof window !== "undefined" ? window.location.origin : ""}/?invite=${activeServer.invite_code || activeServer.id.slice(0, 8)}`}
+                value={getInviteUrl()}
                 className="flex-1 px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-xs outline-none"
               />
               <button
@@ -2029,6 +2414,14 @@ export function CordlyApp() {
                 Копировать
               </button>
             </div>
+            {(getPublicOrigin().includes("localhost") ||
+              getPublicOrigin().includes("127.0.0.1")) && (
+              <p className="mt-3 text-[11px] leading-relaxed text-amber-300 bg-amber-500/10 border border-amber-400/20 rounded-xl px-3 py-2">
+                ⚠️ Сейчас сайт открыт на localhost — друг такую ссылку не откроет.
+                Задеплой на Vercel и копируй ссылку с публичного адреса
+                (например, cordly.vercel.app), либо задай NEXT_PUBLIC_APP_URL.
+              </p>
+            )}
           </div>
         </div>
       )}

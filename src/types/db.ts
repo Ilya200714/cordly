@@ -11,6 +11,14 @@ export interface Profile {
   created_at: string;
 }
 
+export interface Friendship {
+  id: string;
+  requester_id: string;
+  addressee_id: string;
+  status: "pending" | "accepted";
+  created_at?: string | null;
+}
+
 export interface ServerMember {
   id: string;
   server_id: string;
