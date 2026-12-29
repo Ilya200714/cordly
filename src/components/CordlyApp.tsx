@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabase";
 import type {
+  CallSignal,
   Channel,
   DirectMessage,
   Friendship,
@@ -37,6 +38,15 @@ function formatTime(iso: string) {
   return new Date(iso).toLocaleTimeString("ru-RU", {
     hour: "2-digit",
     minute: "2-digit",
+  });
+}
+
+function formatDate(iso?: string | null) {
+  if (!iso) return "—";
+  return new Date(iso).toLocaleDateString("ru-RU", {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
   });
 }
 
@@ -96,6 +106,8 @@ export function CordlyApp() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [dms, setDms] = useState<DirectMessage[]>([]);
   const [friendships, setFriendships] = useState<Friendship[]>([]);
+  const [serverMembers, setServerMembers] = useState<ServerMember[]>([]);
+  const [membershipRows, setMembershipRows] = useState<ServerMember[]>([]);
 
   // Mode: server vs DM vs Friends home (default to DM/Friends on login)
   const [mode, setMode] = useState<"server" | "dm">("dm");
@@ -109,6 +121,10 @@ export function CordlyApp() {
   const [voiceDeafened, setVoiceDeafened] = useState(false);
   const [voiceMuted, setVoiceMuted] = useState(false);
   const [viewVoiceStage, setViewVoiceStage] = useState(false);
+  // DM-звонки (личные сообщения)
+  const [dmCallUserId, setDmCallUserId] = useState<string | null>(null);
+  const [dmCallWithVideo, setDmCallWithVideo] = useState(false);
+  const [incomingCall, setIncomingCall] = useState<CallSignal | null>(null);
 
   // Composer
   const [msgText, setMsgText] = useState("");
@@ -122,6 +138,9 @@ export function CordlyApp() {
   const [showChannelModal, setShowChannelModal] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [showInviteModal, setShowInviteModal] = useState(false);
+  const [showJoinModal, setShowJoinModal] = useState(false);
+  const [showAddFriendsModal, setShowAddFriendsModal] = useState(false);
+  const [inviteInput, setInviteInput] = useState("");
   const [newServerName, setNewServerName] = useState("");
   const [newChannelName, setNewChannelName] = useState("");
   const [newChannelType, setNewChannelType] = useState<"text" | "voice">("text");
@@ -134,6 +153,7 @@ export function CordlyApp() {
 
   // Оптимистичная отправка: temp-сообщения ждут подтверждения от БД/Realtime
   const pendingTempsRef = useRef<Set<string>>(new Set());
+  const currentCallSignalRef = useRef<string | null>(null);
   const profilesRef = useRef<Profile[]>([]);
   useEffect(() => {
     profilesRef.current = profiles;
@@ -183,6 +203,192 @@ export function CordlyApp() {
     return created as Profile;
   };
 
+  // --- Вступление на сервер по инвайту (ссылка целиком или один код) ---
+  const extractInviteCode = (raw: string) => {
+    const value = raw.trim();
+    if (!value) return "";
+    const param = value.match(/[?&]invite=([^&\s#]+)/);
+    if (param) return decodeURIComponent(param[1]);
+    try {
+      const url = new URL(value);
+      const parts = url.pathname.split("/").filter(Boolean);
+      return parts[parts.length - 1] || value;
+    } catch {
+      return value.split(/\s+/)[0];
+    }
+  };
+
+  const joinServerByInvite = async (
+    raw: string,
+    userId: string
+  ): Promise<Server | null> => {
+    const code = extractInviteCode(raw);
+    if (!code) {
+      notify("Вставьте ссылку-приглашение или код сервера");
+      return null;
+    }
+    let target: Server | null = null;
+    const { data: rpcData } = await supabase.rpc("server_by_invite", {
+      code,
+    });
+    target = (rpcData?.[0] as Server | undefined) ?? null;
+    if (!target) {
+      const { data } = await supabase
+        .from("servers")
+        .select("*")
+        .eq("invite_code", code)
+        .maybeSingle();
+      target = (data as Server | null) ?? null;
+    }
+    if (!target) {
+      notify(
+        "Сервер по этой ссылке не найден. Проверь ссылку (нужен публичный адрес сайта, не localhost) или выполни upgrade_v5.sql"
+      );
+      return null;
+    }
+
+    const { data: existingMember } = await supabase
+      .from("server_members")
+      .select("id")
+      .eq("server_id", target.id)
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (!existingMember) {
+      const { error } = await supabase
+        .from("server_members")
+        .insert({ server_id: target.id, user_id: userId });
+      if (error) {
+        const errCode = (error as unknown as { code?: string }).code;
+        if (errCode !== "23505") {
+          notify(
+            `Не удалось вступить на сервер (выполни upgrade_v5.sql): ${error.message}`
+          );
+          return null;
+        }
+      }
+    }
+
+    setServers((prev) =>
+      prev.some((s) => s.id === target!.id) ? prev : [...prev, target!]
+    );
+    setMode("server");
+    setActiveServerId(target.id);
+    notify(
+      existingMember
+        ? `Сервер «${target.name}» открыт`
+        : `Вы вступили на сервер «${target.name}»`,
+      "ok"
+    );
+    return target;
+  };
+
+  // --- DM-звонки ---
+  const dmRoomName = (a: string, b: string) =>
+    `dm-${[a, b].sort().join("-")}`;
+
+  const endDmCall = async () => {
+    const signalId = currentCallSignalRef.current;
+    currentCallSignalRef.current = null;
+    setDmCallUserId(null);
+    setDmCallWithVideo(false);
+    setVoiceDeafened(false);
+    setVoiceMuted(false);
+    if (signalId) {
+      await supabase.from("call_signals").delete().eq("id", signalId);
+    }
+  };
+
+  const startDmCall = async (withVideo = false) => {
+    if (!session?.user || !activeDmUserId) return;
+    if (activeDmUserId === session.user.id) return;
+    const otherId = activeDmUserId;
+    if (currentCallSignalRef.current) await endDmCall();
+    if (incomingCall?.caller_id === otherId) {
+      await supabase
+        .from("call_signals")
+        .update({ status: "declined" })
+        .eq("id", incomingCall.id);
+      setIncomingCall(null);
+    }
+    const roomName = dmRoomName(session.user.id, otherId);
+    const { data, error } = await supabase
+      .from("call_signals")
+      .upsert(
+        {
+          caller_id: session.user.id,
+          callee_id: otherId,
+          room_name: roomName,
+          status: "calling",
+        },
+        { onConflict: "caller_id,callee_id" }
+      )
+      .select()
+      .single();
+    if (data) currentCallSignalRef.current = data.id;
+    if (error) {
+      notify(
+        `Звонок начнётся у тебя, но собеседник его не увидит (выполни upgrade_v5.sql): ${error.message}`
+      );
+    }
+    setActiveVoiceChannel(null);
+    setVoiceMembers([]);
+    setViewVoiceStage(false);
+    setMode("dm");
+    setDmCallUserId(otherId);
+    setDmCallWithVideo(withVideo);
+    setVoiceDeafened(false);
+    setVoiceMuted(false);
+    sounds.joinVoice();
+  };
+
+  const acceptIncomingCall = async () => {
+    if (!incomingCall || !session?.user) return;
+    if (
+      currentCallSignalRef.current &&
+      currentCallSignalRef.current !== incomingCall.id
+    ) {
+      await endDmCall();
+    }
+    const callerId = incomingCall.caller_id;
+    const { data, error } = await supabase
+      .from("call_signals")
+      .update({ status: "accepted" })
+      .eq("id", incomingCall.id)
+      .eq("callee_id", session.user.id)
+      .select()
+      .single();
+    if (data) currentCallSignalRef.current = data.id;
+    if (error) {
+      notify(`Не удалось принять звонок: ${error.message}`);
+      return;
+    }
+    setIncomingCall(null);
+    setActiveVoiceChannel(null);
+    setVoiceMembers([]);
+    setViewVoiceStage(false);
+    setMode("dm");
+    setActiveDmUserId(callerId);
+    setDmCallUserId(callerId);
+    setDmCallWithVideo(false);
+    setVoiceDeafened(false);
+    setVoiceMuted(false);
+    sounds.joinVoice();
+  };
+
+  const declineIncomingCall = async () => {
+    if (!incomingCall) return;
+    const signalId = incomingCall.id;
+    setIncomingCall(null);
+    const { error } = await supabase
+      .from("call_signals")
+      .update({ status: "declined" })
+      .eq("id", signalId);
+    if (error) {
+      await supabase.from("call_signals").delete().eq("id", signalId);
+    }
+  };
+
   // 1. Auth
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
@@ -204,6 +410,11 @@ export function CordlyApp() {
       setMessages([]);
       setDms([]);
       setFriendships([]);
+      setServerMembers([]);
+      setMembershipRows([]);
+      setDmCallUserId(null);
+      setIncomingCall(null);
+      currentCallSignalRef.current = null;
       return;
     }
 
@@ -233,38 +444,20 @@ export function CordlyApp() {
 
       if (allProfiles) setProfiles(allProfiles as Profile[]);
       if (friendRows) setFriendships(friendRows as Friendship[]);
-      if (srvList && srvList.length > 0) {
-        const list = srvList as Server[];
-        setServers(list);
 
-        // Auto-join server from ?invite=CODE (серверы приватные:
-        // сначала находим по коду через RPC, затем вступаем как участник)
-        const params = new URLSearchParams(window.location.search);
-        const invite = params.get("invite");
-        if (invite) {
-          window.history.replaceState({}, "", window.location.pathname);
-          const { data: rpcData } = await supabase.rpc("server_by_invite", {
-            code: invite,
-          });
-          const viaRpc = (rpcData?.[0] as Server | undefined) ?? null;
-          const target =
-            viaRpc ?? list.find((s) => s.invite_code === invite) ?? null;
-          if (target) {
-            // Вступаем в сервер (если v3 ещё не применён — тихо игнорируем ошибку)
-            await supabase
-              .from("server_members")
-              .insert({ server_id: target.id, user_id: session.user.id });
-            if (!list.some((s) => s.id === target.id)) {
-              setServers((prev) =>
-                prev.some((s) => s.id === target.id) ? prev : [...prev, target]
-              );
-            }
-            setMode("server");
-            setActiveServerId(target.id);
-            notify(`Вы вступили на сервер «${target.name}»`, "ok");
-            return;
-          }
-        }
+      const list = (srvList ?? []) as Server[];
+      setServers(list);
+
+      // Вступление по ?invite=CODE — работает даже если у пользователя
+      // ещё нет ни одного сервера (раньше инвайт терялся в этом случае)
+      const params = new URLSearchParams(window.location.search);
+      const invite = params.get("invite");
+      if (invite) {
+        window.history.replaceState({}, "", window.location.pathname);
+        const joined = await joinServerByInvite(invite, session.user.id);
+        if (joined) return;
+      }
+      if (list.length > 0) {
         setActiveServerId((prev) => prev ?? list[0].id);
       }
     })();
@@ -287,6 +480,118 @@ export function CordlyApp() {
       setActiveChannelId(firstText ? firstText.id : null);
     })();
   }, [session, activeServerId, mode]);
+
+  // Загрузка участников активного сервера
+  useEffect(() => {
+    if (!session?.user || !activeServerId) {
+      setServerMembers([]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const { data, error } = await supabase
+        .from("server_members")
+        .select("*")
+        .eq("server_id", activeServerId);
+      if (cancelled) return;
+      if (error) {
+        notify(`Участники сервера (выполните upgrade_v5.sql): ${error.message}`);
+        setServerMembers([]);
+      } else {
+        setServerMembers((data ?? []) as ServerMember[]);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [session, activeServerId]);
+
+  // Участники всех моих серверов (нужно для «общие серверы» в ЛС)
+  useEffect(() => {
+    if (!session?.user || servers.length === 0) {
+      setMembershipRows([]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const ids = servers.map((s) => s.id);
+      const { data } = await supabase
+        .from("server_members")
+        .select("*")
+        .in("server_id", ids);
+      if (!cancelled && data) setMembershipRows(data as ServerMember[]);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [session, servers]);
+
+  // Входящие DM-звонки (Realtime по call_signals)
+  useEffect(() => {
+    if (!session?.user) return;
+    const myId = session.user.id;
+    let cancelled = false;
+
+    (async () => {
+      const { data } = await supabase
+        .from("call_signals")
+        .select("*")
+        .eq("callee_id", myId)
+        .eq("status", "calling")
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (!cancelled && data) setIncomingCall(data as CallSignal);
+    })();
+
+    const sub = supabase
+      .channel(`calls:${myId}`)
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "call_signals" },
+        (p) => {
+          const row = p.new as CallSignal;
+          if (row.callee_id === myId && row.status === "calling") {
+            setIncomingCall(row);
+            sounds.message();
+          }
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "call_signals" },
+        (p) => {
+          const row = p.new as CallSignal;
+          if (
+            row.caller_id === myId &&
+            row.status === "declined" &&
+            currentCallSignalRef.current === row.id
+          ) {
+            notify("Собеседник отклонил звонок");
+            void endDmCall();
+          }
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "DELETE", schema: "public", table: "call_signals" },
+        (p) => {
+          const row = p.old as CallSignal;
+          if (row.callee_id === myId) {
+            setIncomingCall((cur) => (cur?.id === row.id ? null : cur));
+          }
+          if (currentCallSignalRef.current === row.id) {
+            void endDmCall();
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      cancelled = true;
+      supabase.removeChannel(sub);
+    };
+  }, [session]);
 
   // 4. Channel Messages + Realtime
   useEffect(() => {
@@ -539,6 +844,14 @@ export function CordlyApp() {
         { event: "INSERT", schema: "public", table: "server_members" },
         async (p) => {
           const row = p.new as ServerMember;
+          setServerMembers((prev) =>
+            row.server_id === activeServerId && !prev.some((m) => m.id === row.id)
+              ? [...prev, row]
+              : prev
+          );
+          setMembershipRows((prev) =>
+            prev.some((m) => m.id === row.id) ? prev : [...prev, row]
+          );
           if (row.user_id !== session.user.id) return;
           const { data } = await supabase
             .from("servers")
@@ -559,6 +872,20 @@ export function CordlyApp() {
         { event: "DELETE", schema: "public", table: "server_members" },
         (p) => {
           const row = p.old as ServerMember;
+          setServerMembers((prev) =>
+            prev.filter(
+              (m) =>
+                m.id !== row.id &&
+                !(m.server_id === row.server_id && m.user_id === row.user_id)
+            )
+          );
+          setMembershipRows((prev) =>
+            prev.filter(
+              (m) =>
+                m.id !== row.id &&
+                !(m.server_id === row.server_id && m.user_id === row.user_id)
+            )
+          );
           if (row.user_id !== session.user.id) return;
           setServers((prev) => prev.filter((s) => s.id !== row.server_id));
           setActiveServerId((cur) => (cur === row.server_id ? null : cur));
@@ -1093,6 +1420,48 @@ export function CordlyApp() {
     notify("Заявка в друзья отправлена!", "ok");
   };
 
+  const addFriendToServer = async (friendId: string) => {
+    if (!activeServer || !session?.user) return;
+    if (friendId === activeServer.owner_id) {
+      notify("Этот пользователь уже владелец сервера", "ok");
+      return;
+    }
+    if (serverMembers.some((m) => m.user_id === friendId)) {
+      notify("Пользователь уже на этом сервере", "ok");
+      return;
+    }
+    const { data, error } = await supabase
+      .from("server_members")
+      .insert({ server_id: activeServer.id, user_id: friendId })
+      .select()
+      .single();
+    if (error) {
+      const errCode = (error as unknown as { code?: string }).code;
+      if (errCode === "23505") {
+        notify("Пользователь уже на этом сервере", "ok");
+        return;
+      }
+      notify(
+        `Не удалось добавить друга на сервер (выполни upgrade_v5.sql): ${error.message}`
+      );
+      return;
+    }
+    if (data) {
+      const row = data as ServerMember;
+      setServerMembers((prev) =>
+        prev.some((m) => m.id === row.id) ? prev : [...prev, row]
+      );
+      setMembershipRows((prev) =>
+        prev.some((m) => m.id === row.id) ? prev : [...prev, row]
+      );
+    }
+    const friend = profiles.find((p) => p.id === friendId);
+    notify(
+      `${friend?.display_name ?? "Пользователь"} теперь на сервере «${activeServer.name}»`,
+      "ok"
+    );
+  };
+
   const openProfile = () => {
     if (!me) return;
     setProfName(me.display_name);
@@ -1131,6 +1500,13 @@ export function CordlyApp() {
   const handleSignOut = async () => {
     if (!confirm("Точно ли вы хотите выйти из аккаунта?")) return;
     setActiveVoiceChannel(null);
+    const signalId = currentCallSignalRef.current;
+    currentCallSignalRef.current = null;
+    setDmCallUserId(null);
+    setIncomingCall(null);
+    if (signalId) {
+      await supabase.from("call_signals").delete().eq("id", signalId);
+    }
     await supabase.auth.signOut();
   };
 
@@ -1263,6 +1639,16 @@ export function CordlyApp() {
   const outgoingRequests = friendships.filter(
     (f) => f.status === "pending" && f.requester_id === myUserId
   );
+  const serverMemberIds = new Set<string>(serverMembers.map((m) => m.user_id));
+  if (activeServer) serverMemberIds.add(activeServer.owner_id);
+  const serverMemberProfiles = profiles.filter((p) => serverMemberIds.has(p.id));
+  const sharedServers = activeDmUser
+    ? servers.filter((s) =>
+        membershipRows.some(
+          (m) => m.server_id === s.id && m.user_id === activeDmUser.id
+        )
+      )
+    : [];
 
   const bgMain = dark ? "bg-[#111216] text-zinc-100" : "bg-white text-zinc-900";
   const bgSide = dark ? "bg-[#16171d]" : "bg-zinc-100";
@@ -1338,6 +1724,16 @@ export function CordlyApp() {
         >
           +
         </button>
+
+        <button
+          title="Вступить на сервер по ссылке или коду"
+          onClick={() => setShowJoinModal(true)}
+          className={`w-11 h-11 rounded-3xl text-base transition-all flex items-center justify-center hover:rounded-2xl hover:bg-indigo-500 hover:text-white ${
+            dark ? "bg-white/[0.06] text-zinc-300" : "bg-white text-zinc-700"
+          }`}
+        >
+          🔗
+        </button>
       </nav>
 
       {/* Sidebar */}
@@ -1358,6 +1754,13 @@ export function CordlyApp() {
                 className="text-zinc-400 hover:text-indigo-400 text-sm px-1"
               >
                 🔗
+              </button>
+              <button
+                title="Добавить друзей на сервер"
+                onClick={() => setShowAddFriendsModal(true)}
+                className="text-zinc-400 hover:text-indigo-400 text-sm px-1"
+              >
+                👥
               </button>
               <button
                 title="Создать канал"
@@ -1465,6 +1868,7 @@ export function CordlyApp() {
                             if (isJoined) {
                               setViewVoiceStage(true);
                             } else {
+                              if (dmCallUserId) void endDmCall();
                               sounds.joinVoice();
                               setActiveVoiceChannel(c);
                               setViewVoiceStage(true);
@@ -1659,6 +2063,32 @@ export function CordlyApp() {
               : activeChannel?.name ?? "Создайте сервер"}
           </span>
           <div className="flex-1" />
+          {mode === "dm" && activeDmUserId && (
+            <>
+              <button
+                onClick={() => void startDmCall(false)}
+                title="Аудиовызов"
+                className={`px-2 py-1 rounded-lg text-sm transition active:scale-90 ${
+                  dmCallUserId === activeDmUserId
+                    ? "bg-emerald-500/25 text-emerald-300"
+                    : "hover:bg-white/[0.06] text-zinc-300"
+                }`}
+              >
+                📞
+              </button>
+              <button
+                onClick={() => void startDmCall(true)}
+                title="Видеовызов"
+                className={`px-2 py-1 rounded-lg text-sm transition active:scale-90 ${
+                  dmCallUserId === activeDmUserId
+                    ? "bg-emerald-500/25 text-emerald-300"
+                    : "hover:bg-white/[0.06] text-zinc-300"
+                }`}
+              >
+                🎥
+              </button>
+            </>
+          )}
           {mode === "server" && (
             <input
               value={searchQuery}
@@ -1716,6 +2146,32 @@ export function CordlyApp() {
           )}
 
           <section className={`${viewVoiceStage && activeVoiceChannel ? "hidden" : "flex"} flex-1 flex-col min-w-0`}>
+            {mode === "dm" && dmCallUserId && me && (
+              <div className="h-[330px] md:h-[360px] shrink-0 border-b border-white/[0.06]">
+                <VoiceConnection
+                  roomName={dmRoomName(session.user.id, dmCallUserId)}
+                  displayName={me.display_name}
+                  userId={me.id}
+                  onLeave={() => void endDmCall()}
+                >
+                  <VoiceStage
+                    channelTitle={
+                      getProfile(dmCallUserId)?.display_name ?? "Личный звонок"
+                    }
+                    dmCall
+                    autoCamera={dmCallWithVideo}
+                    deafened={voiceDeafened}
+                    setDeafened={setVoiceDeafened}
+                    micMuted={voiceMuted}
+                    setMicMuted={setVoiceMuted}
+                    avatarMap={Object.fromEntries(
+                      profiles.map((p) => [p.id, p.avatar_url])
+                    )}
+                    onLeave={() => void endDmCall()}
+                  />
+                </VoiceConnection>
+              </div>
+            )}
             {mode === "dm" && !activeDmUserId ? (
               <div className="flex-1 flex flex-col min-h-0">
                 <div className={`px-5 py-3 border-b ${borderCol} flex items-center gap-3 flex-wrap`}>
@@ -2064,10 +2520,77 @@ export function CordlyApp() {
             ) : (
             <>
             <div className="flex-1 overflow-y-auto p-4 space-y-2">
+              {mode === "dm" && activeDmUser && (
+                <div className="pt-5 pb-5 px-2 border-b border-white/[0.06] mb-3">
+                  <div
+                    className="w-20 h-20 rounded-full flex items-center justify-center text-3xl font-bold text-white shrink-0 relative overflow-hidden"
+                    style={{ background: activeDmUser.avatar_color }}
+                  >
+                    {activeDmUser.avatar_url ? (
+                      <img src={activeDmUser.avatar_url} alt="" className="w-full h-full object-cover" />
+                    ) : (
+                      activeDmUser.display_name[0]?.toUpperCase()
+                    )}
+                    <span
+                      className={`w-5 h-5 rounded-full absolute right-0 bottom-0 border-4 border-[#111216] ${
+                        STATUS_DOT[activeDmUser.status] ?? "bg-emerald-400"
+                      }`}
+                    />
+                  </div>
+                  <div className="text-2xl font-extrabold mt-3">
+                    {activeDmUser.display_name}
+                  </div>
+                  <div className="text-[15px] text-zinc-300">
+                    @{activeDmUser.username}
+                  </div>
+                  <p className="text-sm text-zinc-300 mt-3">
+                    Это начало истории ваших личных сообщений с{" "}
+                    <span className="font-semibold text-white">
+                      {activeDmUser.display_name}
+                    </span>
+                    .
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2 mt-3">
+                    {sharedServers.length > 0 && (
+                      <button
+                        onClick={() => {
+                          setMode("server");
+                          setActiveServerId(sharedServers[0].id);
+                          setViewVoiceStage(false);
+                        }}
+                        title={sharedServers.map((s) => s.name).join(", ")}
+                        className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] text-xs font-semibold transition"
+                      >
+                        🏠 {sharedServers.length}{" "}
+                        {sharedServers.length === 1
+                          ? "общий сервер"
+                          : "общих сервера"}
+                      </button>
+                    )}
+                    {friendshipWith(activeDmUser.id) && (
+                      <button
+                        onClick={() => {
+                          const rel = friendshipWith(activeDmUser.id);
+                          if (rel) void removeFriendship(rel.id);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-rose-500/20 hover:text-rose-300 text-xs font-semibold transition"
+                      >
+                        Удалить из друзей
+                      </button>
+                    )}
+                    <button
+                      onClick={() => void startDmCall(false)}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500 text-indigo-200 hover:text-white text-xs font-semibold transition"
+                    >
+                      📞 Позвонить
+                    </button>
+                  </div>
+                </div>
+              )}
               {mode === "dm" ? (
                 dms.length === 0 ? (
                   <div className="text-sm text-zinc-500 p-6 text-center">
-                    Начните личный диалог!
+                    Сообщений пока нет — напишите первым или позвоните 📞
                   </div>
                 ) : (
                   dms.map((m) => {
@@ -2342,48 +2865,191 @@ export function CordlyApp() {
             )}
           </section>
 
-          {/* Members */}
+          {/* Right panel: профиль собеседника в ЛС / участники сервера */}
           {showMembers && (
-            <aside className={`hidden md:block w-52 shrink-0 ${bgSide} p-3 overflow-y-auto border-l ${borderCol}`}>
-              <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 mb-2">
-                Участники — {profiles.length}
-              </div>
-              <div className="space-y-1">
-                {profiles.map((p) => (
-                  <button
-                    key={p.id}
-                    onClick={() => {
-                      if (p.id !== session.user.id) {
-                        setMode("dm");
-                        setActiveDmUserId(p.id);
-                      }
+            <aside
+              className={`hidden md:block shrink-0 ${bgSide} overflow-y-auto border-l ${borderCol} ${
+                mode === "dm" && activeDmUser ? "w-72" : "w-52"
+              }`}
+            >
+              {mode === "dm" && activeDmUser ? (
+                <div>
+                  <div
+                    className="h-24 shrink-0"
+                    style={{
+                      background: `linear-gradient(120deg, ${activeDmUser.avatar_color} 0%, #191a21 78%)`,
                     }}
-                    className="w-full flex items-center gap-2.5 p-1.5 rounded-xl hover:bg-white/[0.05] text-left transition"
-                  >
-                    <div
-                      className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 relative overflow-hidden"
-                      style={{ background: p.avatar_color }}
-                    >
-                      {p.avatar_url ? (
-                        <img src={p.avatar_url} alt="" className="w-full h-full object-cover" />
-                      ) : (
-                        p.display_name[0]?.toUpperCase()
-                      )}
+                  />
+                  <div className="px-4 pb-4">
+                    <div className="-mt-10 relative w-20 h-20">
+                      <div
+                        className="w-20 h-20 rounded-full flex items-center justify-center text-2xl font-bold text-white overflow-hidden border-4 border-[#16171d]"
+                        style={{ background: activeDmUser.avatar_color }}
+                      >
+                        {activeDmUser.avatar_url ? (
+                          <img src={activeDmUser.avatar_url} alt="" className="w-full h-full object-cover" />
+                        ) : (
+                          activeDmUser.display_name[0]?.toUpperCase()
+                        )}
+                      </div>
                       <span
-                        className={`w-2.5 h-2.5 rounded-full absolute -right-0.5 -bottom-0.5 border-2 border-[#16171d] ${
-                          STATUS_DOT[p.status] ?? "bg-emerald-400"
+                        className={`w-5 h-5 rounded-full absolute right-0 bottom-0 border-4 border-[#16171d] ${
+                          STATUS_DOT[activeDmUser.status] ?? "bg-emerald-400"
                         }`}
                       />
                     </div>
-                    <div className="min-w-0">
-                      <div className="text-sm truncate">{p.display_name}</div>
-                      {p.custom_status && (
-                        <div className="text-[10px] text-zinc-500 truncate">{p.custom_status}</div>
-                      )}
+                    <div className="text-lg font-bold mt-2 leading-tight">
+                      {activeDmUser.display_name}
                     </div>
-                  </button>
-                ))}
-              </div>
+                    <div className="text-xs text-zinc-400 truncate">
+                      @{activeDmUser.username}
+                    </div>
+                    {activeDmUser.custom_status && (
+                      <div className="text-xs text-zinc-300 mt-1">
+                        {activeDmUser.custom_status}
+                      </div>
+                    )}
+
+                    <div className="mt-4 rounded-xl bg-black/30 border border-white/[0.06] p-3 space-y-3">
+                      <div>
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 mb-1.5">
+                          Общие серверы — {sharedServers.length}
+                        </div>
+                        {sharedServers.length === 0 ? (
+                          <div className="text-xs text-zinc-500">Нет общих серверов</div>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {sharedServers.map((s) => (
+                              <button
+                                key={s.id}
+                                onClick={() => {
+                                  setMode("server");
+                                  setActiveServerId(s.id);
+                                  setViewVoiceStage(false);
+                                }}
+                                className="w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-white/[0.06] text-left transition"
+                              >
+                                <span className="w-8 h-8 rounded-xl bg-white/[0.08] flex items-center justify-center text-[10px] font-bold shrink-0">
+                                  {s.short || s.name.slice(0, 2).toUpperCase()}
+                                </span>
+                                <span className="text-sm truncate">{s.name}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      {friendshipWith(activeDmUser.id)?.status === "accepted" && (
+                        <div>
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                            В друзьях с
+                          </div>
+                          <div className="text-xs text-zinc-300 mt-0.5">
+                            {formatDate(friendshipWith(activeDmUser.id)?.created_at)}
+                          </div>
+                        </div>
+                      )}
+                      <div>
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                          В Cordly с
+                        </div>
+                        <div className="text-xs text-zinc-300 mt-0.5">
+                          {formatDate(activeDmUser.created_at)}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 mt-3">
+                      <button
+                        onClick={() => void startDmCall(false)}
+                        className="px-3 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold transition"
+                      >
+                        📞 Позвонить
+                      </button>
+                      <button
+                        onClick={() => void startDmCall(true)}
+                        className="px-3 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-xs font-semibold transition"
+                      >
+                        🎥 Видео
+                      </button>
+                    </div>
+                    {friendshipWith(activeDmUser.id) && (
+                      <button
+                        onClick={() => {
+                          const rel = friendshipWith(activeDmUser.id);
+                          if (rel) void removeFriendship(rel.id);
+                        }}
+                        className="w-full mt-2 px-3 py-2 rounded-xl bg-white/[0.05] hover:bg-rose-500/20 hover:text-rose-300 text-xs font-semibold transition"
+                      >
+                        Удалить из друзей
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="p-3">
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">
+                      {mode === "server"
+                        ? `Участники — ${serverMemberProfiles.length}`
+                        : `Друзья — ${friendIds.size}`}
+                    </div>
+                    {mode === "server" && activeServer && (
+                      <button
+                        onClick={() => setShowAddFriendsModal(true)}
+                        title="Добавить друзей на сервер"
+                        className="text-[10px] font-semibold text-indigo-300 hover:text-white bg-indigo-500/15 hover:bg-indigo-500 px-2 py-1 rounded-lg transition"
+                      >
+                        + Друг
+                      </button>
+                    )}
+                  </div>
+                  <div className="space-y-1">
+                    {(mode === "server"
+                      ? serverMemberProfiles
+                      : profiles.filter((p) => friendIds.has(p.id))
+                    ).map((p) => (
+                      <button
+                        key={p.id}
+                        onClick={() => {
+                          if (p.id !== session.user.id) {
+                            setMode("dm");
+                            setActiveDmUserId(p.id);
+                          }
+                        }}
+                        className="w-full flex items-center gap-2.5 p-1.5 rounded-xl hover:bg-white/[0.05] text-left transition"
+                      >
+                        <div
+                          className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 relative overflow-hidden"
+                          style={{ background: p.avatar_color }}
+                        >
+                          {p.avatar_url ? (
+                            <img src={p.avatar_url} alt="" className="w-full h-full object-cover" />
+                          ) : (
+                            p.display_name[0]?.toUpperCase()
+                          )}
+                          <span
+                            className={`w-2.5 h-2.5 rounded-full absolute -right-0.5 -bottom-0.5 border-2 border-[#16171d] ${
+                              STATUS_DOT[p.status] ?? "bg-emerald-400"
+                            }`}
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-sm truncate">
+                            {p.display_name}
+                            {mode === "server" &&
+                              activeServer?.owner_id === p.id && (
+                                <span title="Владелец сервера"> 👑</span>
+                              )}
+                          </div>
+                          {p.custom_status && (
+                            <div className="text-[10px] text-zinc-500 truncate">{p.custom_status}</div>
+                          )}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </aside>
           )}
         </div>
@@ -2422,6 +3088,189 @@ export function CordlyApp() {
                 (например, cordly.vercel.app), либо задай NEXT_PUBLIC_APP_URL.
               </p>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Join by invite link/code */}
+      {showJoinModal && (
+        <div
+          className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50"
+          onClick={() => setShowJoinModal(false)}
+        >
+          <div
+            className="w-96 max-w-[92vw] bg-[#1c1d24] text-white rounded-2xl p-6 border border-white/10 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-lg font-bold mb-2">Вступить на сервер</h3>
+            <p className="text-xs text-zinc-400 mb-4 leading-relaxed">
+              Вставь ссылку-приглашение целиком (http://…/?invite=…) или только код сервера.
+              Ссылка должна быть с публичного адреса сайта, а не localhost.
+            </p>
+            <input
+              autoFocus
+              value={inviteInput}
+              onChange={(e) => setInviteInput(e.target.value)}
+              onKeyDown={async (e) => {
+                if (e.key !== "Enter") return;
+                const joined = await joinServerByInvite(inviteInput, session.user.id);
+                if (joined) {
+                  setInviteInput("");
+                  setShowJoinModal(false);
+                }
+              }}
+              placeholder="https://cordly.vercel.app/?invite=…"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-sm outline-none focus:border-indigo-500 mb-4"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setShowJoinModal(false)}
+                className="px-3 py-1.5 text-sm text-zinc-400"
+              >
+                Отмена
+              </button>
+              <button
+                onClick={async () => {
+                  const joined = await joinServerByInvite(inviteInput, session.user.id);
+                  if (joined) {
+                    setInviteInput("");
+                    setShowJoinModal(false);
+                  }
+                }}
+                className="px-4 py-1.5 text-sm rounded-xl bg-indigo-500 hover:bg-indigo-400 font-semibold"
+              >
+                Вступить
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Add friends to server */}
+      {showAddFriendsModal && activeServer && (
+        <div
+          className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50"
+          onClick={() => setShowAddFriendsModal(false)}
+        >
+          <div
+            className="w-[28rem] max-w-[94vw] max-h-[86vh] flex flex-col bg-[#1c1d24] text-white rounded-2xl p-6 border border-white/10 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-lg font-bold mb-1">
+              Добавить друзей на «{activeServer.name}»
+            </h3>
+            <p className="text-xs text-zinc-400 mb-4 leading-relaxed">
+              После добавления сервер сразу появится у друга в списке слева —
+              ссылка-приглашение больше не нужна.
+            </p>
+            <div className="overflow-y-auto space-y-2 pr-1">
+              {profiles.filter(
+                (p) =>
+                  p.id !== session.user.id &&
+                  p.id !== activeServer.owner_id &&
+                  friendIds.has(p.id) &&
+                  !serverMemberIds.has(p.id)
+              ).length === 0 ? (
+                <div className="text-sm text-zinc-500 py-6 text-center leading-relaxed">
+                  {friendIds.size === 0
+                    ? "Сначала добавь кого-нибудь в друзья во вкладке «Друзья»."
+                    : "Все твои друзья уже на этом сервере."}
+                </div>
+              ) : (
+                profiles
+                  .filter(
+                    (p) =>
+                      p.id !== session.user.id &&
+                      p.id !== activeServer.owner_id &&
+                      friendIds.has(p.id) &&
+                      !serverMemberIds.has(p.id)
+                  )
+                  .map((p) => (
+                    <div
+                      key={p.id}
+                      className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-white/[0.03] border border-white/[0.06]"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div
+                          className="w-9 h-9 rounded-full flex items-center justify-center text-sm font-bold text-white shrink-0 overflow-hidden"
+                          style={{ background: p.avatar_color }}
+                        >
+                          {p.avatar_url ? (
+                            <img src={p.avatar_url} alt="" className="w-full h-full object-cover" />
+                          ) : (
+                            p.display_name[0]?.toUpperCase()
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="font-semibold text-sm truncate">{p.display_name}</div>
+                          <div className="text-xs text-zinc-500 truncate">@{p.username}</div>
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => void addFriendToServer(p.id)}
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-500 hover:bg-indigo-400 text-white shrink-0"
+                      >
+                        Добавить
+                      </button>
+                    </div>
+                  ))
+              )}
+            </div>
+            <div className="flex justify-end mt-4">
+              <button
+                onClick={() => setShowAddFriendsModal(false)}
+                className="px-4 py-1.5 text-sm rounded-xl bg-white/[0.08] hover:bg-white/[0.14] font-semibold"
+              >
+                Закрыть
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Входящий DM-звонок */}
+      {incomingCall && (
+        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center z-[90] px-4">
+          <div className="w-96 max-w-[92vw] bg-[#1c1d24] text-white rounded-3xl p-7 border border-white/10 shadow-2xl text-center">
+            {(() => {
+              const caller = getProfile(incomingCall.caller_id);
+              return (
+                <>
+                  <div
+                    className="w-24 h-24 mx-auto rounded-full flex items-center justify-center text-3xl font-bold text-white overflow-hidden ring-4 ring-emerald-400/40 animate-pulse"
+                    style={{ background: caller?.avatar_color ?? "#6366f1" }}
+                  >
+                    {caller?.avatar_url ? (
+                      <img src={caller.avatar_url} alt="" className="w-full h-full object-cover" />
+                    ) : (
+                      (caller?.display_name ?? "?")[0]?.toUpperCase()
+                    )}
+                  </div>
+                  <div className="text-xl font-bold mt-4">
+                    {caller?.display_name ?? "Пользователь"}
+                  </div>
+                  <div className="text-sm text-zinc-400 mt-1">
+                    Входящий звонок в личных сообщениях…
+                  </div>
+                  <div className="flex justify-center gap-4 mt-6">
+                    <button
+                      onClick={() => void declineIncomingCall()}
+                      title="Отклонить"
+                      className="w-14 h-14 rounded-full bg-rose-600 hover:bg-rose-500 text-white text-xl transition active:scale-90"
+                    >
+                      <span className="inline-block rotate-[135deg]">📞</span>
+                    </button>
+                    <button
+                      onClick={() => void acceptIncomingCall()}
+                      title="Принять"
+                      className="w-14 h-14 rounded-full bg-emerald-500 hover:bg-emerald-400 text-white text-xl transition active:scale-90"
+                    >
+                      📞
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
           </div>
         </div>
       )}

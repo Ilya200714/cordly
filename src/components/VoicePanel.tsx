@@ -28,6 +28,10 @@ interface VoiceStageProps {
   setDeafened: (v: boolean) => void;
   micMuted: boolean;
   setMicMuted: (v: boolean) => void;
+  /** Компактный звонок 1-на-1 в ЛС: круглые аватары на чёрном фоне */
+  dmCall?: boolean;
+  /** Сразу включить камеру (кнопка видеозвонка в ЛС) */
+  autoCamera?: boolean;
 }
 
 export function VoiceStage({
@@ -39,6 +43,8 @@ export function VoiceStage({
   setDeafened,
   micMuted,
   setMicMuted,
+  dmCall = false,
+  autoCamera = false,
 }: VoiceStageProps) {
   const participants = useParticipants();
   const {
@@ -69,6 +75,16 @@ export function VoiceStage({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deafened, micMuted, localParticipant]);
+
+  // Видеозвонок в ЛС: камеру включаем сами один раз при входе
+  const autoCameraAppliedRef = useRef(false);
+  useEffect(() => {
+    if (autoCamera && !autoCameraAppliedRef.current && !isCameraEnabled) {
+      autoCameraAppliedRef.current = true;
+      localParticipant.setCameraEnabled(true).catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoCamera, localParticipant]);
 
   // Дефен глушит ВЫХОДЯЩИЙ звук на уровне <audio> элементов (страховка к RoomAudioRenderer)
   useEffect(() => {
@@ -118,7 +134,9 @@ export function VoiceStage({
     participants.length <= 1
       ? "grid-cols-1 max-w-2xl"
       : participants.length === 2
-      ? "grid-cols-1 md:grid-cols-2 max-w-5xl"
+      ? dmCall
+        ? "grid-cols-2 max-w-3xl"
+        : "grid-cols-1 md:grid-cols-2 max-w-5xl"
       : "grid-cols-2 lg:grid-cols-3 max-w-6xl";
 
   return (
@@ -126,7 +144,11 @@ export function VoiceStage({
       ref={containerRef}
       className="flex-1 flex flex-col bg-[#0b0c10] relative overflow-hidden"
     >
-      <div className="flex-1 flex items-center justify-center p-6 overflow-y-auto">
+      <div
+        className={`flex-1 flex items-center justify-center overflow-y-auto ${
+          dmCall ? "p-4" : "p-6"
+        }`}
+      >
         <div className={`grid ${gridCols} gap-4 w-full mx-auto`}>
           {screenTracks.map((st) => (
             <div
@@ -163,11 +185,19 @@ export function VoiceStage({
             return (
               <div
                 key={p.identity}
-                className={`relative aspect-video rounded-2xl overflow-hidden flex items-center justify-center transition-all border-2 ${
-                  speaking
-                    ? "border-emerald-400 shadow-[0_0_24px_rgba(52,211,153,0.28)]"
-                    : "border-white/[0.06]"
-                } bg-gradient-to-br from-[#23242e] to-[#171820]`}
+                className={`relative overflow-hidden flex items-center justify-center transition-all ${
+                  dmCall
+                    ? `h-44 md:h-52 rounded-2xl border-2 bg-black ${
+                        speaking
+                          ? "border-emerald-400"
+                          : "border-transparent"
+                      }`
+                    : `aspect-video rounded-2xl border-2 ${
+                        speaking
+                          ? "border-emerald-400 shadow-[0_0_24px_rgba(52,211,153,0.28)]"
+                          : "border-white/[0.06]"
+                      } bg-gradient-to-br from-[#23242e] to-[#171820]`
+                }`}
               >
                 {pCam ? (
                   <>
@@ -190,7 +220,9 @@ export function VoiceStage({
                   </>
                 ) : (
                   <div
-                    className={`w-24 h-24 rounded-full flex items-center justify-center text-3xl font-bold text-white shadow-xl bg-gradient-to-br from-indigo-500 to-violet-600 overflow-hidden transition-transform ${
+                    className={`${
+                      dmCall ? "w-24 h-24 md:w-28 md:h-28 text-3xl" : "w-24 h-24 text-3xl"
+                    } rounded-full flex items-center justify-center font-bold text-white shadow-xl bg-gradient-to-br from-indigo-500 to-violet-600 overflow-hidden transition-transform ${
                       speaking ? "scale-105 ring-4 ring-emerald-400/50" : ""
                     }`}
                   >
@@ -226,7 +258,7 @@ export function VoiceStage({
         </div>
       </div>
 
-      <div className="shrink-0 pb-6 flex justify-center px-4">
+      <div className={`shrink-0 flex justify-center px-4 ${dmCall ? "pb-4" : "pb-6"}`}>
         <div className="flex items-center gap-2 bg-[#1c1d24]/95 backdrop-blur-xl border border-white/10 rounded-2xl px-3 py-2 shadow-2xl">
           <button
             onClick={toggleMic}

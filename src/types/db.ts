@@ -19,6 +19,15 @@ export interface Friendship {
   created_at?: string | null;
 }
 
+export interface CallSignal {
+  id: string;
+  caller_id: string;
+  callee_id: string;
+  room_name: string;
+  status: "calling" | "accepted" | "declined";
+  created_at?: string | null;
+}
+
 export interface ServerMember {
   id: string;
   server_id: string;
