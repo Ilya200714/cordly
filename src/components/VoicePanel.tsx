@@ -164,6 +164,9 @@ interface VoiceMeshContextValue {
   gainActive: Record<string, boolean>;
   /** Для каких собеседников звук доски уже идёт через свой GainNode */
   sbGainActive: Record<string, boolean>;
+  /** WebAudio-контекст реально running (иначе GainNode молчит и нужен fallback в <audio>) */
+  ctxRunning: boolean;
+  resumeAudio: () => void;
   setMicEnabled: (on: boolean) => Promise<void>;
   toggleCamera: () => Promise<void>;
   toggleScreen: (quality?: ScreenQuality) => Promise<void>;
@@ -544,8 +547,8 @@ export function VoiceStage({
         const vol = mesh.peerVolume[cid] ?? 1;
         mesh.setPeerGain(cid, muted ? 0 : vol);
         if (
-          (!isSb && mesh.gainActive[cid]) ||
-          (isSb && mesh.sbGainActive?.[cid])
+          (!isSb && mesh.gainActive[cid] && mesh.ctxRunning) ||
+          (isSb && mesh.sbGainActive?.[cid] && mesh.ctxRunning)
         ) {
           // Звук уже идёт через GainNode — элемент глушим, иначе будет двойной вывод
           el.muted = true;
@@ -568,6 +571,7 @@ export function VoiceStage({
     mesh?.mutedPeers,
     mesh?.gainActive,
     mesh?.sbGainActive,
+    mesh?.ctxRunning,
   ]);
 
   // Участники наружу (для сайдбара в серверном режиме)
@@ -906,7 +910,9 @@ export function VoiceStage({
                     data-conn={p.connId}
                     className="hidden"
                     ref={(el) => {
-                      if (el && el.srcObject !== p.stream) el.srcObject = p.stream;
+                      if (!el) return;
+                      if (el.srcObject !== p.stream) el.srcObject = p.stream;
+                      if (el.paused) void el.play().catch(() => {});
                     }}
                   />
                 )}
@@ -1530,6 +1536,7 @@ export function VoiceConnection({
   }, []);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const [ctxRunning, setCtxRunning] = useState(false);
   const analyserCacheRef = useRef(new WeakMap<MediaStreamTrack, AnalyserNode>());
 
   const getAudioCtx = useCallback((): AudioContext | null => {
@@ -1540,12 +1547,22 @@ export function VoiceConnection({
           .webkitAudioContext;
       if (!Ctx) return null;
       audioCtxRef.current = new Ctx();
+      audioCtxRef.current.onstatechange = () => {
+        setCtxRunning(audioCtxRef.current?.state === "running");
+      };
+      setCtxRunning(audioCtxRef.current.state === "running");
     }
     if (audioCtxRef.current.state === "suspended") {
       void audioCtxRef.current.resume().catch(() => {});
     }
     return audioCtxRef.current;
   }, []);
+
+  const resumeAudio = useCallback(() => {
+    const ctx = getAudioCtx();
+    if (ctx && ctx.state === "suspended")
+      void ctx.resume().catch(() => {});
+  }, [getAudioCtx]);
 
   const disconnectGainNode = useCallback((connId: string) => {
     const node = gainNodesRef.current.get(connId);
@@ -2218,6 +2235,7 @@ export function VoiceConnection({
   const setMicEnabled = useCallback(
     async (on: boolean) => {
       if (on) {
+        resumeAudio();
         try {
           let track = micTrackRef.current;
           if (!track || track.readyState !== "live") {
@@ -2257,7 +2275,7 @@ export function VoiceConnection({
         enabled: on,
       });
     },
-    [broadcast, displayName, syncAllSenders, userId]
+    [broadcast, displayName, resumeAudio, syncAllSenders, userId]
   );
 
   const toggleCamera = useCallback(async () => {
@@ -2549,6 +2567,8 @@ export function VoiceConnection({
     setPeerGain,
     gainActive,
     sbGainActive,
+    ctxRunning,
+    resumeAudio,
     setPeerVolume,
     setPeerMuted,
     setHiddenVideo,
