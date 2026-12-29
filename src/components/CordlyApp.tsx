@@ -179,6 +179,23 @@ function formatDate(iso?: string | null) {
   });
 }
 
+function sameDay(a?: string | null, b?: string | null) {
+  if (!a || !b) return false;
+  const da = new Date(a);
+  const db = new Date(b);
+  return (
+    da.getFullYear() === db.getFullYear() &&
+    da.getMonth() === db.getMonth() &&
+    da.getDate() === db.getDate()
+  );
+}
+
+function pluralServers(n: number) {
+  if (n === 1) return "общий сервер";
+  if (n >= 2 && n <= 4) return "общих сервера";
+  return "общих серверов";
+}
+
 function escapeHtml(str: string) {
   return str
     .replace(/&/g, "&amp;")
@@ -2814,6 +2831,29 @@ export function CordlyApp() {
     }
   };
 
+  // «Помахать пользователю» (как в Discord): первое сообщение пустого ЛС
+  const waveDmUser = async () => {
+    if (!session?.user || !activeDmUserId) return;
+    if (blockedIds.includes(activeDmUserId)) return;
+    const { data, error } = await supabase
+      .from("direct_messages")
+      .insert({
+        sender_id: session.user.id,
+        receiver_id: activeDmUserId,
+        content: "👋",
+      })
+      .select()
+      .single();
+    if (!error && data) {
+      const row = data as DirectMessage;
+      setDms((prev) =>
+        prev.some((m) => m.id === row.id) ? prev : [...prev, row]
+      );
+    } else if (error) {
+      notify(`Не удалось помахать: ${error.message}`);
+    }
+  };
+
   const respondFriendRequest = async (friendshipId: string, accept: boolean) => {
     if (!session?.user) return;
     if (!accept) {
@@ -5272,11 +5312,14 @@ export function CordlyApp() {
                       }`}
                     />
                   </div>
-                  <div className="text-2xl font-extrabold mt-3">
+                  <div className="text-[32px] leading-tight font-extrabold mt-3">
                     {activeDmUser.display_name}
                   </div>
                   <div className="text-[15px] text-zinc-300">
                     @{activeDmUser.username}
+                  </div>
+                  <div className="text-xs text-zinc-500 mt-1">
+                    В Cordly с {formatDate(activeDmUser.created_at)}
                   </div>
                   <p className="text-sm text-zinc-300 mt-3">
                     Это начало истории ваших личных сообщений с{" "}
@@ -5294,12 +5337,20 @@ export function CordlyApp() {
                           setViewVoiceStage(false);
                         }}
                         title={sharedServers.map((s) => s.name).join(", ")}
-                        className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] text-xs font-semibold transition"
+                        className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] text-xs font-semibold transition flex items-center gap-2"
                       >
-                        🏠 {sharedServers.length}{" "}
-                        {sharedServers.length === 1
-                          ? "общий сервер"
-                          : "общих сервера"}
+                        <span className="flex -space-x-1.5">
+                          {sharedServers.slice(0, 4).map((s) => (
+                            <span
+                              key={s.id}
+                              title={s.name}
+                              className="w-5 h-5 rounded-full bg-indigo-500/90 border-2 border-[#111216] flex items-center justify-center text-[8px] font-bold text-white"
+                            >
+                              {(s.short || s.name)[0]?.toUpperCase()}
+                            </span>
+                          ))}
+                        </span>
+                        {sharedServers.length} {pluralServers(sharedServers.length)}
                       </button>
                     )}
                     {friendshipWith(activeDmUser.id) && (
@@ -5314,6 +5365,14 @@ export function CordlyApp() {
                       </button>
                     )}
                     <button
+                      onClick={() => void toggleBlockUser(activeDmUser.id)}
+                      className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-rose-500/20 hover:text-rose-300 text-xs font-semibold transition"
+                    >
+                      {blockedIds.includes(activeDmUser.id)
+                        ? "Разблокировать"
+                        : "Заблокировать"}
+                    </button>
+                    <button
                       onClick={() => void startDmCall(false)}
                       className="px-3 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500 text-indigo-200 hover:text-white text-xs font-semibold transition"
                     >
@@ -5324,19 +5383,43 @@ export function CordlyApp() {
               )}
               {mode === "dm" ? (
                 dms.length === 0 ? (
-                  <div className="text-sm text-zinc-500 p-6 text-center">
-                    Сообщений пока нет — напишите первым или позвоните 📞
+                  <div className="px-2 pt-2 pb-4 flex flex-col items-start gap-2">
+                    {activeDmUser && !activeDmBlocked && (
+                      <button
+                        onClick={() => void waveDmUser()}
+                        className="px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-sm font-semibold transition active:scale-95 shadow-lg shadow-indigo-500/25"
+                      >
+                        👋 Помахать пользователю
+                      </button>
+                    )}
+                    <span className="text-xs text-zinc-500">
+                      Или просто напишите первое сообщение
+                      {activeDmUser ? ` — ${activeDmUser.display_name}` : ""}.
+                    </span>
                   </div>
                 ) : (
                   dms
                     .filter((m) => !blockedIds.includes(m.sender_id))
-                    .map((m) => {
+                    .map((m, idx, arr) => {
                     const author = getProfile(m.sender_id);
+                    const showDmDate =
+                      idx === 0 ||
+                      !sameDay(arr[idx - 1].created_at, m.created_at);
                     const reactEntries = Object.entries(m.reactions ?? {}).filter(
                       ([, arr]) => arr.length > 0
                     );
                     return (
-                      <div key={m.id} className="group flex gap-3 px-2.5 py-1.5 rounded-xl hover:bg-white/[0.04] relative">
+                      <div key={m.id}>
+                      {showDmDate && (
+                        <div className="flex items-center gap-3 px-2 pt-4 pb-1 select-none">
+                          <div className="h-px flex-1 bg-white/[0.08]" />
+                          <span className="text-[11px] font-semibold text-zinc-400">
+                            {formatDate(m.created_at)}
+                          </span>
+                          <div className="h-px flex-1 bg-white/[0.08]" />
+                        </div>
+                      )}
+                      <div className="group flex gap-3 px-2.5 py-1.5 rounded-xl hover:bg-white/[0.04] relative">
                         <div
                           title="Открыть профиль"
                           onClick={() => openPopout(m.sender_id)}
@@ -5447,6 +5530,7 @@ export function CordlyApp() {
                           </button>
                         </div>
                       </div>
+                      </div>
                     );
                   })
                 )
@@ -5455,15 +5539,27 @@ export function CordlyApp() {
                   {activeServer ? "Сообщений пока нет. Напишите первым!" : "Нажмите + слева, чтобы создать сервер."}
                 </div>
               ) : (
-                filteredMessages.map((m) => {
+                filteredMessages.map((m, idx, arr) => {
                   const author = m.profiles ?? getProfile(m.author_id);
+                  const showDate =
+                    idx === 0 ||
+                    !sameDay(arr[idx - 1].created_at, m.created_at);
                   const isMine = m.author_id === session.user.id;
                   const reactEntries = Object.entries(m.reactions ?? {}).filter(
                     ([, arr]) => arr.length > 0
                   );
                   return (
+                    <div key={m.id}>
+                      {showDate && (
+                        <div className="flex items-center gap-3 px-2 pt-4 pb-1 select-none">
+                          <div className="h-px flex-1 bg-white/[0.08]" />
+                          <span className="text-[11px] font-semibold text-zinc-400">
+                            {formatDate(m.created_at)}
+                          </span>
+                          <div className="h-px flex-1 bg-white/[0.08]" />
+                        </div>
+                      )}
                     <div
-                      key={m.id}
                       className="group flex gap-3 px-2.5 py-1.5 rounded-xl hover:bg-white/[0.04] relative transition"
                     >
                       <div
@@ -5656,6 +5752,7 @@ export function CordlyApp() {
                           </>
                         )}
                       </div>
+                    </div>
                     </div>
                   );
                 })
