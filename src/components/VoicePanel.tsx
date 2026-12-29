@@ -59,6 +59,12 @@ export function VoiceStage({
   } = useLocalParticipant();
   const connectionState = useConnectionState();
   const [micError, setMicError] = useState<string | null>(null);
+  const [roomInfo, setRoomInfo] = useState<{
+    ok: boolean;
+    host?: string;
+    error?: string;
+    participants?: { identity: string; name: string }[];
+  } | null>(null);
 
   const cameraTracks = useTracks([Track.Source.Camera], {
     onlySubscribed: false,
@@ -118,6 +124,30 @@ export function VoiceStage({
     });
   }, [participants]);
 
+  // Серверная правда о комнате: сколько участников видит сам LiveKit.
+  // Отличает «второй не дошёл до комнаты» от «клиент не отрисовал второго».
+  useEffect(() => {
+    if (!roomName) return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const res = await fetch(
+          `/api/livekit/room-info?room=${encodeURIComponent(roomName)}`
+        );
+        const data = await res.json();
+        if (!cancelled) setRoomInfo(data);
+      } catch {
+        if (!cancelled) setRoomInfo({ ok: false, error: "network" });
+      }
+    };
+    load();
+    const id = setInterval(load, 3000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [roomName]);
+
   // Видеозвонок в ЛС: камеру включаем сами один раз при входе
   const autoCameraAppliedRef = useRef(false);
   useEffect(() => {
@@ -142,7 +172,10 @@ export function VoiceStage({
     if (!onMembersChange) return;
     onMembersChange(
       participants.map((p) => ({
-        identity: p.identity,
+        // identity подключения = userId + _join_суффикс; наружу отдаём базовый userId
+        identity: /^[0-9a-f-]{36}/i.test(p.identity)
+          ? p.identity.slice(0, 36)
+          : p.identity,
         name: p.name || p.identity,
         // При дефене не показываем «говорит» даже если LiveKit это видит
         isSpeaking: !deafened && p.isSpeaking,
@@ -227,12 +260,29 @@ export function VoiceStage({
             ) : connectionState !== ConnectionState.Connected ? (
               <>Подключение к голосовому серверу LiveKit…</>
             ) : participants.length <= 1 ? (
-              <>
-                Пока в комнате только вы (участников: {participants.length}).
-                Второй человек должен зайти в этот же голосовой канал или принять
-                DM-звонок.
-                {roomName ? ` Комната: …${roomName.slice(-8)}` : ""}
-              </>
+              roomInfo?.participants && roomInfo.participants.length > 1 ? (
+                <>
+                  Сервер LiveKit уже видит участников:{" "}
+                  {roomInfo.participants.map((p) => p.name).join(", ")} — но ваш
+                  экран показывает одного. Переподключитесь: выйдите из
+                  голосового канала/звонка и зайдите снова.
+                  {roomInfo.host ? ` Сервер: ${roomInfo.host}.` : ""}
+                </>
+              ) : (
+                <>
+                  Пока в комнате только вы (участников на экране:{" "}
+                  {participants.length}). Сервер LiveKit видит:{" "}
+                  {roomInfo?.ok
+                    ? `${roomInfo.participants?.length ?? 0}`
+                    : roomInfo?.error || "нет данных"}
+                  . Второй человек должен зайти в этот же голосовой канал или
+                  принять DM-звонок по тому же публичному адресу сайта.
+                  {roomName ? ` Комната: …${roomName.slice(-8)}.` : ""}
+                  {roomInfo?.host ? ` Сервер: ${roomInfo.host}.` : ""} Ваш
+                  identity: …
+                  {localParticipant.identity.slice(0, 36).slice(-6)}.
+                </>
+              )
             ) : (
               <>Ваш микрофон сейчас выключен — собеседник вас не слышит.</>
             )}
@@ -275,7 +325,11 @@ export function VoiceStage({
               (t) => t.participant.identity === p.identity
             );
             const initial = (p.name || p.identity || "?")[0].toUpperCase();
-            const avatarUrl = avatarMap?.[p.identity] ?? null;
+            const baseIdentity = /^[0-9a-f-]{36}/i.test(p.identity)
+              ? p.identity.slice(0, 36)
+              : p.identity;
+            const avatarUrl =
+              avatarMap?.[baseIdentity] ?? avatarMap?.[p.identity] ?? null;
             const speaking = !deafened && p.isSpeaking;
             return (
               <div
@@ -446,6 +500,24 @@ export function VoiceConnection({
   const [token, setToken] = useState<string | null>(null);
   const [wsUrl, setWsUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  // Уникальный suffix на каждое подключение: одинаковый identity у двух
+  // подключений выбивает первое из комнаты (LiveKit заменяет участника).
+  const connSuffixRef = useRef(Math.random().toString(36).slice(2, 10));
+  const livekitIdentity = `${userId}_join_${connSuffixRef.current}`;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleDisconnected = () => {
+    // Отключение при перемонтировании/размонтировании комнаты — не «выход»:
+    // иначе повторный mount успевал сбросить активный звонок в родителе.
+    if (mountedRef.current) onLeave();
+  };
 
   useEffect(() => {
     let active = true;
@@ -457,7 +529,7 @@ export function VoiceConnection({
         const params = new URLSearchParams({
           room: roomName,
           username: displayName,
-          identity: userId,
+          identity: livekitIdentity,
         });
         const res = await fetch(`/api/livekit/token?${params.toString()}`);
         const data = await res.json();
@@ -495,7 +567,7 @@ export function VoiceConnection({
 
   return (
     <LiveKitRoom
-      key={`${roomName}:${userId}`}
+      key={`${roomName}:${livekitIdentity}`}
       token={token}
       serverUrl={wsUrl}
       connect={true}
@@ -509,7 +581,7 @@ export function VoiceConnection({
       onConnected={() => {
         console.info("[LiveKit] connected to room", roomName);
       }}
-      onDisconnected={onLeave}
+      onDisconnected={handleDisconnected}
       style={{ display: "contents" }}
     >
       {children}

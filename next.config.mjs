@@ -1,6 +1,8 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  reactStrictMode: true,
+  // StrictMode в dev перемонтирует эффекты: LiveKitRoom успел бы
+  // подключиться, отключиться и снова подключиться с тем же identity.
+  reactStrictMode: false,
 };
 
 export default nextConfig;
