@@ -71,6 +71,8 @@ export type ScreenQuality = "720" | "1080" | "fps";
 
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun.services.mozilla.com" },
   { urls: "stun:openrelay.metered.ca:3478" },
   {
     urls: "turn:openrelay.metered.ca:80",
@@ -555,6 +557,7 @@ export function VoiceStage({
         } else {
           el.muted = muted;
           el.volume = muted ? 0 : Math.min(1, Math.max(0, vol));
+          if (el.paused) void el.play().catch(() => {});
         }
         if (speakerId) {
           const withSink = el as HTMLAudioElement & {
@@ -678,6 +681,19 @@ export function VoiceStage({
       {callStartedAt && formatCallDuration() && (
         <div className="absolute left-3 top-3 z-20 px-2.5 py-1 rounded-lg bg-black/60 backdrop-blur text-xs font-medium text-white tabular-nums">
           📞 {formatCallDuration()}
+        </div>
+      )}
+      {mesh && (
+        <div className="absolute right-3 top-3 z-20 max-w-[65%] px-2.5 py-1 rounded-lg bg-black/60 backdrop-blur text-[10px] leading-relaxed font-mono text-zinc-300 truncate">
+          ctx: {mesh.ctxRunning ? "running" : "suspended"} · мик:{" "}
+          {mesh.isMicOn ? mesh.localMicTrack?.readyState ?? "?" : "выкл"} ·{" "}
+          {participants
+            .filter((pp) => !pp.isLocal)
+            .map(
+              (pp) =>
+                `${pp.name}: ${mesh.peerStats[pp.connId]?.state ?? "?"} ауд=${pp.stream?.getAudioTracks().length ?? 0} доска=${pp.sbStream?.getAudioTracks().length ?? 0}`
+            )
+            .join(" · ") || "нет собеседников"}
         </div>
       )}
       {!mini &&
@@ -1564,6 +1580,17 @@ export function VoiceConnection({
       void ctx.resume().catch(() => {});
   }, [getAudioCtx]);
 
+  // Любой клик/клавиша в звонке — оживляем AudioContext (политика автоплея Chrome)
+  useEffect(() => {
+    const wake = () => resumeAudio();
+    window.addEventListener("pointerdown", wake);
+    window.addEventListener("keydown", wake);
+    return () => {
+      window.removeEventListener("pointerdown", wake);
+      window.removeEventListener("keydown", wake);
+    };
+  }, [resumeAudio]);
+
   const disconnectGainNode = useCallback((connId: string) => {
     const node = gainNodesRef.current.get(connId);
     if (!node) return;
@@ -1901,9 +1928,19 @@ export function VoiceConnection({
             if (pc.connectionState === "connected") return;
             if (peer.restartAttempts >= 6) {
               console.warn(
-                "[VoiceMesh] ICE restart exhausted for",
+                "[VoiceMesh] ICE restart exhausted, recreating peer",
                 remoteConnId
               );
+              try {
+                const info = { userId: peer.userId, name: peer.name };
+                closePeer(remoteConnId);
+                const fresh = createPeer(
+                  remoteConnId,
+                  info.userId,
+                  info.name
+                );
+                void initiateOfferRef.current(fresh);
+              } catch {}
               return;
             }
             peer.restartAttempts += 1;
@@ -2493,8 +2530,14 @@ export function VoiceConnection({
       const next: Record<string, boolean> = {};
       next.local = levelOf(micTrackRef.current ?? undefined) > 0.06;
       peersRef.current.forEach((peer) => {
-        const track = peer.stream.getAudioTracks()[0];
-        next[peer.connId] = track ? levelOf(track) > 0.06 : false;
+        let lvl = 0;
+        const all = [
+          ...peer.stream.getAudioTracks(),
+          ...peer.sbStream.getAudioTracks(),
+          ...peer.screenStream.getAudioTracks(),
+        ];
+        for (const tr of all) lvl = Math.max(lvl, levelOf(tr));
+        next[peer.connId] = lvl > 0.06;
       });
       setSpeakingByConn((prev) =>
         JSON.stringify(prev) === JSON.stringify(next) ? prev : next
