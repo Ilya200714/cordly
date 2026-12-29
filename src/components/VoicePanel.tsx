@@ -1536,6 +1536,7 @@ export function VoiceConnection({
   const micTrackRef = useRef<MediaStreamTrack | null>(null);
   const camTrackRef = useRef<MediaStreamTrack | null>(null);
   const screenTrackRef = useRef<MediaStreamTrack | null>(null);
+  const screenQualityRef = useRef<ScreenQuality>("1080");
   const screenAudioTrackRef = useRef<MediaStreamTrack | null>(null);
   const sbDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const sbTrackRef = useRef<MediaStreamTrack | null>(null);
@@ -1804,6 +1805,32 @@ export function VoiceConnection({
     sync("screen", screenTrackRef.current);
     sync("screenAudio", screenAudioTrackRef.current);
     sync("sb", sbTrackRef.current);
+    // Лимиты битрейта: без них экран (1080p/60fps) забивает relay
+    // на 5-10+ Мбит/с и звук тонет в очереди на ~20 секунд
+    const tuneSender = (
+      sender: RTCRtpSender | undefined,
+      patch: Partial<RTCRtpEncodingParameters>
+    ) => {
+      if (!sender) return;
+      try {
+        const params = sender.getParameters();
+        const enc = params.encodings?.[0] ?? {};
+        const merged = { ...enc, ...patch };
+        if (JSON.stringify(enc) === JSON.stringify(merged)) return;
+        params.encodings = [merged];
+        sender.setParameters(params).catch(() => {});
+      } catch {}
+    };
+    if (screenTrackRef.current) {
+      const q = screenQualityRef.current;
+      tuneSender(peer.senders.screen, {
+        maxBitrate: q === "720" ? 1200000 : q === "fps" ? 4000000 : 2500000,
+        maxFramerate: q === "fps" ? 60 : 30,
+      });
+    }
+    if (camTrackRef.current)
+      tuneSender(peer.senders.cam, { maxBitrate: 2500000 });
+    tuneSender(peer.senders.mic, { priority: "high" });
   }, []);
 
   const syncAllSenders = useCallback(() => {
@@ -1866,7 +1893,11 @@ export function VoiceConnection({
             (hasExistingAudio && track.id !== peer.screenAudioTrackId));
         if (isSb && !peer.sbTrackId) peer.sbTrackId = track.id;
         const attach = (t: MediaStreamTrack) => {
-          if (t.kind === "video" && peer.screenTrackId && t.id === peer.screenTrackId) {
+          const isScreenVid =
+            t.kind === "video" &&
+            ((!!peer.screenTrackId && t.id === peer.screenTrackId) ||
+              (peer.screenActive && peer.stream.getVideoTracks().length > 0));
+          if (isScreenVid) {
             if (!peer.screenStream.getTracks().includes(t)) {
               peer.screenStream.addTrack(t);
             }
@@ -2444,6 +2475,7 @@ export function VoiceConnection({
 
   const toggleScreen = useCallback(
     async (quality: ScreenQuality = "1080") => {
+      screenQualityRef.current = quality;
       const stopScreen = () => {
         const oldId = screenTrackRef.current?.id;
         screenTrackRef.current?.stop();
