@@ -10,6 +10,7 @@ import type {
   Profile,
   ReactionsMap,
   Server,
+  ServerMember,
   UserStatus,
 } from "@/types/db";
 import {
@@ -129,6 +130,15 @@ export function CordlyApp() {
 
   const bottomRef = useRef<HTMLDivElement>(null);
 
+  // Оптимистичная отправка: temp-сообщения ждут подтверждения от БД/Realtime
+  const pendingTempsRef = useRef<Set<string>>(new Set());
+  const profilesRef = useRef<Profile[]>([]);
+  useEffect(() => {
+    profilesRef.current = profiles;
+  }, [profiles]);
+  const makeTempId = () =>
+    "temp-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+
   const notify = (msg: string, kind: "error" | "ok" = "error") => {
     setToast({ msg, kind });
     setTimeout(() => setToast((cur) => (cur?.msg === msg ? null : cur)), 4500);
@@ -212,16 +222,31 @@ export function CordlyApp() {
         const list = srvList as Server[];
         setServers(list);
 
-        // Auto-select server from ?invite=CODE
+        // Auto-join server from ?invite=CODE (серверы приватные:
+        // сначала находим по коду через RPC, затем вступаем как участник)
         const params = new URLSearchParams(window.location.search);
         const invite = params.get("invite");
         if (invite) {
-          const matched = list.find((s) => s.invite_code === invite);
-          if (matched) {
+          window.history.replaceState({}, "", window.location.pathname);
+          const { data: rpcData } = await supabase.rpc("server_by_invite", {
+            code: invite,
+          });
+          const viaRpc = (rpcData?.[0] as Server | undefined) ?? null;
+          const target =
+            viaRpc ?? list.find((s) => s.invite_code === invite) ?? null;
+          if (target) {
+            // Вступаем в сервер (если v3 ещё не применён — тихо игнорируем ошибку)
+            await supabase
+              .from("server_members")
+              .insert({ server_id: target.id, user_id: session.user.id });
+            if (!list.some((s) => s.id === target.id)) {
+              setServers((prev) =>
+                prev.some((s) => s.id === target.id) ? prev : [...prev, target]
+              );
+            }
             setMode("server");
-            setActiveServerId(matched.id);
-            notify(`Вы перешли по приглашению на «${matched.name}»`, "ok");
-            window.history.replaceState({}, "", window.location.pathname);
+            setActiveServerId(target.id);
+            notify(`Вы вступили на сервер «${target.name}»`, "ok");
             return;
           }
         }
@@ -276,19 +301,33 @@ export function CordlyApp() {
           table: "messages",
           filter: `channel_id=eq.${activeChannelId}`,
         },
-        async (payload) => {
+        (payload) => {
           const newRow = payload.new as Message;
           if (newRow.author_id !== session.user.id) sounds.message();
-          const { data: author } = await supabase
-            .from("profiles")
-            .select("*")
-            .eq("id", newRow.author_id)
-            .maybeSingle();
-          setMessages((prev) =>
-            prev.some((m) => m.id === newRow.id)
-              ? prev
-              : [...prev, { ...newRow, profiles: author as Profile | null }]
-          );
+          setMessages((prev) => {
+            if (prev.some((m) => m.id === newRow.id)) return prev;
+            // Моё оптимистичное temp-сообщение → заменяем на настоящее
+            const tempIdx = prev.findIndex(
+              (m) =>
+                pendingTempsRef.current.has(m.id) &&
+                m.author_id === newRow.author_id &&
+                m.content === newRow.content &&
+                (m.image_url ?? null) === (newRow.image_url ?? null)
+            );
+            if (tempIdx >= 0) {
+              pendingTempsRef.current.delete(prev[tempIdx].id);
+              const copy = [...prev];
+              copy[tempIdx] = {
+                ...newRow,
+                profiles: prev[tempIdx].profiles ?? null,
+              };
+              return copy;
+            }
+            const author =
+              profilesRef.current.find((pr) => pr.id === newRow.author_id) ??
+              null;
+            return [...prev, { ...newRow, profiles: author }];
+          });
         }
       )
       .on(
@@ -365,9 +404,23 @@ export function CordlyApp() {
             (row.sender_id === myId && row.receiver_id === activeDmUserId) ||
             (row.sender_id === activeDmUserId && row.receiver_id === myId);
           if (isPair) {
-            setDms((prev) =>
-              prev.some((m) => m.id === row.id) ? prev : [...prev, row]
-            );
+            setDms((prev) => {
+              if (prev.some((m) => m.id === row.id)) return prev;
+              const tempIdx = prev.findIndex(
+                (m) =>
+                  pendingTempsRef.current.has(m.id) &&
+                  m.sender_id === row.sender_id &&
+                  m.content === row.content &&
+                  (m.image_url ?? null) === (row.image_url ?? null)
+              );
+              if (tempIdx >= 0) {
+                pendingTempsRef.current.delete(prev[tempIdx].id);
+                const copy = [...prev];
+                copy[tempIdx] = row;
+                return copy;
+              }
+              return [...prev, row];
+            });
           }
         }
       )
@@ -422,6 +475,36 @@ export function CordlyApp() {
               prev.some((c) => c.id === ch.id) ? prev : [...prev, ch]
             );
           }
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "server_members" },
+        async (p) => {
+          const row = p.new as ServerMember;
+          if (row.user_id !== session.user.id) return;
+          const { data } = await supabase
+            .from("servers")
+            .select("*")
+            .eq("id", row.server_id)
+            .maybeSingle();
+          if (data) {
+            setServers((prev) =>
+              prev.some((s) => s.id === data.id)
+                ? prev
+                : [...prev, data as Server]
+            );
+          }
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "DELETE", schema: "public", table: "server_members" },
+        (p) => {
+          const row = p.old as ServerMember;
+          if (row.user_id !== session.user.id) return;
+          setServers((prev) => prev.filter((s) => s.id !== row.server_id));
+          setActiveServerId((cur) => (cur === row.server_id ? null : cur));
         }
       )
       .subscribe();
@@ -489,6 +572,11 @@ export function CordlyApp() {
     }
 
     if (srv) {
+      // Создатель сразу становится участником (иначе сервер не виден по RLS)
+      await supabase.from("server_members").insert({
+        server_id: srv.id,
+        user_id: session.user.id,
+      });
       await supabase.from("channels").insert([
         { server_id: srv.id, name: "general", type: "text", topic: "Общий чат", position: 0 },
         { server_id: srv.id, name: "Общий голосовой", type: "voice", position: 1 },
@@ -565,19 +653,84 @@ export function CordlyApp() {
     if (!url) return;
 
     if (mode === "dm" && activeDmUserId) {
-      await supabase.from("direct_messages").insert({
-        sender_id: session.user.id,
-        receiver_id: activeDmUserId,
-        content: "",
-        image_url: url,
-      });
+      const tempId = makeTempId();
+      pendingTempsRef.current.add(tempId);
+      setDms((prev) => [
+        ...prev,
+        {
+          id: tempId,
+          sender_id: session.user.id,
+          receiver_id: activeDmUserId,
+          content: "",
+          image_url: url,
+          reactions: {},
+          created_at: new Date().toISOString(),
+        },
+      ]);
+      const { data, error } = await supabase
+        .from("direct_messages")
+        .insert({
+          sender_id: session.user.id,
+          receiver_id: activeDmUserId,
+          content: "",
+          image_url: url,
+        })
+        .select()
+        .single();
+      pendingTempsRef.current.delete(tempId);
+      if (error) {
+        setDms((prev) => prev.filter((m) => m.id !== tempId));
+        notify(`Ошибка DM: ${error.message}`);
+      } else if (data) {
+        setDms((prev) => {
+          if (prev.some((m) => m.id === data.id)) {
+            return prev.filter((m) => m.id !== tempId);
+          }
+          return prev.map((m) =>
+            m.id === tempId ? (data as DirectMessage) : m
+          );
+        });
+      }
     } else if (activeChannelId) {
-      await supabase.from("messages").insert({
-        channel_id: activeChannelId,
-        author_id: session.user.id,
-        content: "",
-        image_url: url,
-      });
+      const tempId = makeTempId();
+      pendingTempsRef.current.add(tempId);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: tempId,
+          channel_id: activeChannelId,
+          author_id: session.user.id,
+          content: "",
+          image_url: url,
+          reactions: {},
+          edited: false,
+          created_at: new Date().toISOString(),
+          profiles: me,
+        },
+      ]);
+      const { data, error } = await supabase
+        .from("messages")
+        .insert({
+          channel_id: activeChannelId,
+          author_id: session.user.id,
+          content: "",
+          image_url: url,
+        })
+        .select("*, profiles(*)")
+        .single();
+      pendingTempsRef.current.delete(tempId);
+      if (error) {
+        setMessages((prev) => prev.filter((m) => m.id !== tempId));
+        notify(`Ошибка отправки фото: ${error.message}`);
+      } else if (data) {
+        const real = data as Message;
+        setMessages((prev) => {
+          if (prev.some((m) => m.id === real.id)) {
+            return prev.filter((m) => m.id !== tempId);
+          }
+          return prev.map((m) => (m.id === tempId ? real : m));
+        });
+      }
     }
   };
 
@@ -588,25 +741,74 @@ export function CordlyApp() {
 
     if (mode === "dm") {
       if (!activeDmUserId) return;
-      setMsgText("");
-      const { error } = await supabase.from("direct_messages").insert({
+      // Оптимистично: сообщение появляется СРАЗУ, без ожидания сети/Realtime
+      const tempId = makeTempId();
+      pendingTempsRef.current.add(tempId);
+      const receiverId = activeDmUserId;
+      const optimistic: DirectMessage = {
+        id: tempId,
         sender_id: session.user.id,
-        receiver_id: activeDmUserId,
+        receiver_id: receiverId,
         content: text,
-      });
-      if (error) notify(`Ошибка DM: ${error.message}`);
+        image_url: null,
+        reactions: {},
+        created_at: new Date().toISOString(),
+      };
+      setDms((prev) => [...prev, optimistic]);
+      setMsgText("");
+      const { data, error } = await supabase
+        .from("direct_messages")
+        .insert({
+          sender_id: session.user.id,
+          receiver_id: receiverId,
+          content: text,
+        })
+        .select()
+        .single();
+      if (error) {
+        pendingTempsRef.current.delete(tempId);
+        setDms((prev) => prev.filter((m) => m.id !== tempId));
+        setMsgText(text);
+        notify(`Ошибка DM: ${error.message}`);
+      } else if (data) {
+        pendingTempsRef.current.delete(tempId);
+        setDms((prev) => {
+          if (prev.some((m) => m.id === data.id)) {
+            return prev.filter((m) => m.id !== tempId);
+          }
+          return prev.map((m) =>
+            m.id === tempId ? (data as DirectMessage) : m
+          );
+        });
+      }
       return;
     }
 
     if (!activeChannelId) return;
     if (editingMsgId) {
+      const editId = editingMsgId;
+      const prevContent =
+        messages.find((m) => m.id === editId)?.content ?? text;
+      // Оптимистичное редактирование
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === editId ? { ...m, content: text, edited: true } : m
+        )
+      );
+      setEditingMsgId(null);
+      setMsgText("");
       const { error } = await supabase
         .from("messages")
         .update({ content: text, edited: true })
-        .eq("id", editingMsgId);
-      if (error) notify(`Ошибка редактирования: ${error.message}`);
-      setEditingMsgId(null);
-      setMsgText("");
+        .eq("id", editId);
+      if (error) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === editId ? { ...m, content: prevContent } : m
+          )
+        );
+        notify(`Ошибка редактирования: ${error.message}`);
+      }
       return;
     }
 
@@ -614,13 +816,46 @@ export function CordlyApp() {
       text = `> ${replyText}\n${text}`;
       setReplyText(null);
     }
-    setMsgText("");
-    const { error } = await supabase.from("messages").insert({
+    // Оптимистично: сообщение видно мгновенно, не ждём эхо Realtime
+    const tempId = makeTempId();
+    pendingTempsRef.current.add(tempId);
+    const optimistic: Message = {
+      id: tempId,
       channel_id: activeChannelId,
       author_id: session.user.id,
       content: text,
-    });
-    if (error) notify(`Ошибка отправки: ${error.message}`);
+      image_url: null,
+      reactions: {},
+      edited: false,
+      created_at: new Date().toISOString(),
+      profiles: me,
+    };
+    setMessages((prev) => [...prev, optimistic]);
+    setMsgText("");
+    const { data, error } = await supabase
+      .from("messages")
+      .insert({
+        channel_id: activeChannelId,
+        author_id: session.user.id,
+        content: text,
+      })
+      .select("*, profiles(*)")
+      .single();
+    if (error) {
+      pendingTempsRef.current.delete(tempId);
+      setMessages((prev) => prev.filter((m) => m.id !== tempId));
+      setMsgText(text);
+      notify(`Ошибка отправки: ${error.message}`);
+    } else if (data) {
+      pendingTempsRef.current.delete(tempId);
+      const real = data as Message;
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === real.id)) {
+          return prev.filter((m) => m.id !== tempId);
+        }
+        return prev.map((m) => (m.id === tempId ? real : m));
+      });
+    }
   };
 
   const toggleReaction = async (
@@ -639,14 +874,47 @@ export function CordlyApp() {
     if (arr.length) next[emoji] = arr;
     else delete next[emoji];
 
+    // Оптимистично обновляем UI, потом пишем в БД
+    if (target === "dm") {
+      setDms((prev) =>
+        prev.map((m) => (m.id === id ? { ...m, reactions: next } : m))
+      );
+    } else {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === id ? { ...m, reactions: next } : m))
+      );
+    }
     const table = target === "dm" ? "direct_messages" : "messages";
     const { error } = await supabase.from(table).update({ reactions: next }).eq("id", id);
-    if (error) notify(`Реакции (выполните upgrade_v2.sql): ${error.message}`);
+    if (error) {
+      notify(`Реакции (выполните upgrade_v2.sql): ${error.message}`);
+      if (target === "dm") {
+        setDms((prev) =>
+          prev.map((m) => (m.id === id ? { ...m, reactions: current } : m))
+        );
+      } else {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === id ? { ...m, reactions: current } : m))
+        );
+      }
+    }
   };
 
   const handleDeleteMessage = async (id: string) => {
+    const idx = messages.findIndex((m) => m.id === id);
+    const removed = idx >= 0 ? messages[idx] : null;
+    setMessages((prev) => prev.filter((m) => m.id !== id));
     const { error } = await supabase.from("messages").delete().eq("id", id);
-    if (error) notify(`Ошибка удаления: ${error.message}`);
+    if (error) {
+      if (removed) {
+        setMessages((prev) => {
+          const copy = [...prev];
+          copy.splice(Math.min(idx, copy.length), 0, removed);
+          return copy;
+        });
+      }
+      notify(`Ошибка удаления: ${error.message}`);
+    }
   };
 
   const copyInviteLink = () => {
@@ -1027,6 +1295,8 @@ export function CordlyApp() {
                           <div className="mt-1 ml-6 space-y-1">
                             {voiceMembers.map((vm) => {
                               const prof = getProfile(vm.identity);
+                              // При дефене анимация речи не должна светиться
+                              const speaking = !voiceDeafened && vm.isSpeaking;
                               return (
                                 <div
                                   key={vm.identity}
@@ -1034,7 +1304,7 @@ export function CordlyApp() {
                                 >
                                   <div
                                     className={`w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold text-white shrink-0 overflow-hidden ${
-                                      vm.isSpeaking
+                                      speaking
                                         ? "ring-2 ring-emerald-400"
                                         : ""
                                     }`}
@@ -1050,7 +1320,7 @@ export function CordlyApp() {
                                   </div>
                                   <span
                                     className={`text-xs truncate ${
-                                      vm.isSpeaking
+                                      speaking
                                         ? "text-white font-medium"
                                         : "text-zinc-400"
                                     }`}
@@ -1090,6 +1360,8 @@ export function CordlyApp() {
                 sounds.leaveVoice();
                 setActiveVoiceChannel(null);
                 setVoiceMembers([]);
+                setVoiceDeafened(false);
+                setVoiceMuted(false);
                 setViewVoiceStage(false);
               }}
               title="Отключиться"
@@ -1133,8 +1405,13 @@ export function CordlyApp() {
               onClick={() => {
                 const next = !voiceMuted;
                 setVoiceMuted(next);
-                if (next) sounds.mute();
-                else sounds.unmute();
+                if (next) {
+                  sounds.mute();
+                } else {
+                  sounds.unmute();
+                  // Включение микрофона при дефене = undeafen
+                  if (voiceDeafened) setVoiceDeafened(false);
+                }
               }}
               title={voiceMuted ? "Включить микрофон" : "Выключить микрофон"}
               className={`text-sm p-1.5 rounded-lg transition active:scale-90 ${
@@ -1153,6 +1430,7 @@ export function CordlyApp() {
                   setVoiceMuted(true);
                   sounds.deafen();
                 } else {
+                  setVoiceMuted(false);
                   sounds.undeafen();
                 }
               }}
@@ -1220,6 +1498,8 @@ export function CordlyApp() {
                 onLeave={() => {
                   setActiveVoiceChannel(null);
                   setVoiceMembers([]);
+                  setVoiceDeafened(false);
+                  setVoiceMuted(false);
                   setViewVoiceStage(false);
                 }}
               >
@@ -1227,6 +1507,8 @@ export function CordlyApp() {
                   channelTitle={activeVoiceChannel.name}
                   deafened={voiceDeafened}
                   setDeafened={setVoiceDeafened}
+                  micMuted={voiceMuted}
+                  setMicMuted={setVoiceMuted}
                   onMembersChange={setVoiceMembers}
                   avatarMap={Object.fromEntries(
                     profiles.map((p) => [p.id, p.avatar_url])
@@ -1235,6 +1517,8 @@ export function CordlyApp() {
                     sounds.leaveVoice();
                     setActiveVoiceChannel(null);
                     setVoiceMembers([]);
+                    setVoiceDeafened(false);
+                    setVoiceMuted(false);
                     setViewVoiceStage(false);
                   }}
                 />

@@ -23,6 +23,15 @@ create table if not exists public.servers (
   created_at timestamptz not null default now()
 );
 
+-- 2b. Участники серверов (серверы приватные: видны владельцу и участникам)
+create table if not exists public.server_members (
+  id         uuid primary key default gen_random_uuid(),
+  server_id  uuid not null references public.servers(id) on delete cascade,
+  user_id    uuid not null references auth.users(id) on delete cascade,
+  joined_at  timestamptz not null default now(),
+  unique (server_id, user_id)
+);
+
 -- 3. Channels (text / voice)
 create table if not exists public.channels (
   id uuid primary key default gen_random_uuid(),
@@ -90,6 +99,7 @@ create trigger on_auth_user_created
 -- ============================================================
 alter table public.profiles enable row level security;
 alter table public.servers enable row level security;
+alter table public.server_members enable row level security;
 alter table public.channels enable row level security;
 alter table public.messages enable row level security;
 
@@ -99,23 +109,42 @@ create policy "profiles_select" on public.profiles
 create policy "profiles_update_own" on public.profiles
   for update to authenticated using (auth.uid() = id);
 
--- Servers: все авторизованные видят и могут создавать; удаляет только владелец
+-- Server members: свои записи видны; вступать можно только за себя
+grant select, insert, delete on table public.server_members to authenticated;
+create policy "members_select" on public.server_members
+  for select to authenticated using (user_id = auth.uid());
+create policy "members_insert_self" on public.server_members
+  for insert to authenticated with check (user_id = auth.uid());
+create policy "members_delete_self_or_owner" on public.server_members
+  for delete to authenticated
+  using (user_id = auth.uid()
+    or server_id in (select id from public.servers where owner_id = auth.uid()));
+
+-- Servers: видят только владелец и участники (приватные!)
 create policy "servers_select" on public.servers
-  for select to authenticated using (true);
+  for select to authenticated
+  using (owner_id = auth.uid()
+    or id in (select server_id from public.server_members where user_id = auth.uid()));
 create policy "servers_insert" on public.servers
   for insert to authenticated with check (auth.uid() = owner_id);
 create policy "servers_delete_owner" on public.servers
   for delete to authenticated using (auth.uid() = owner_id);
 
--- Channels: все авторизованные видят и создают
+-- Channels: видят и создают только участники сервера
 create policy "channels_select" on public.channels
-  for select to authenticated using (true);
+  for select to authenticated
+  using (server_id in (select server_id from public.server_members where user_id = auth.uid()));
 create policy "channels_insert" on public.channels
-  for insert to authenticated with check (auth.uid() is not null);
+  for insert to authenticated
+  with check (server_id in (select server_id from public.server_members where user_id = auth.uid()));
 
--- Messages: все авторизованные видят; отправляют только от своего имени; правят/удаляют свои
+-- Messages: видят участники сервера канала; отправляют от своего имени; правят/удаляют свои
 create policy "messages_select" on public.messages
-  for select to authenticated using (true);
+  for select to authenticated
+  using (channel_id in (
+    select c.id from public.channels c
+    where c.server_id in (select server_id from public.server_members where user_id = auth.uid())
+  ));
 create policy "messages_insert_own" on public.messages
   for insert to authenticated with check (auth.uid() = author_id);
 create policy "messages_update_own" on public.messages
@@ -128,5 +157,19 @@ create policy "messages_delete_own" on public.messages
 -- ============================================================
 alter publication supabase_realtime add table public.messages;
 alter publication supabase_realtime add table public.servers;
+alter publication supabase_realtime add table public.server_members;
+alter table public.server_members replica identity full;
 alter publication supabase_realtime add table public.channels;
 alter publication supabase_realtime add table public.profiles;
+
+-- Поиск сервера по invite-коду для вступления по ссылке
+alter table public.servers add column if not exists invite_code text unique;
+create or replace function public.server_by_invite(code text)
+returns setof public.servers
+language sql
+security definer
+set search_path = public
+as $$
+  select * from public.servers where invite_code = code limit 1;
+$$;
+grant execute on function public.server_by_invite(text) to authenticated;

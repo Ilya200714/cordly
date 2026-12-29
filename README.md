@@ -8,6 +8,9 @@
 ## 1. Настройка Supabase
 1. Создайте бесплатный проект на https://supabase.com
 2. Откройте **SQL Editor → New Query**, вставьте весь файл `supabase/schema.sql` и нажмите **Run**.
+   Затем так же выполните `supabase/upgrade_v2.sql` (DM, реакции, картинки, invite-коды)
+   и `supabase/upgrade_v3.sql` (ПРИВАТНЫЕ серверы: сервер виден только владельцу и участникам,
+   вступление — по ссылке-приглашению). Для существующих проектов достаточно выполнить v2 и v3.
 3. Откройте **Project Settings → API** и скопируйте:
    - `Project URL` → `NEXT_PUBLIC_SUPABASE_URL`
    - `anon public key` → `NEXT_PUBLIC_SUPABASE_ANON_KEY`

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   LiveKitRoom,
   RoomAudioRenderer,
@@ -26,6 +26,8 @@ interface VoiceStageProps {
   avatarMap?: Record<string, string | null | undefined>;
   deafened: boolean;
   setDeafened: (v: boolean) => void;
+  micMuted: boolean;
+  setMicMuted: (v: boolean) => void;
 }
 
 export function VoiceStage({
@@ -35,6 +37,8 @@ export function VoiceStage({
   avatarMap,
   deafened,
   setDeafened,
+  micMuted,
+  setMicMuted,
 }: VoiceStageProps) {
   const participants = useParticipants();
   const {
@@ -52,22 +56,56 @@ export function VoiceStage({
     onlySubscribed: false,
   }).filter((t) => !t.publication.isMuted);
 
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  // Дефен/мьют из родителя (кнопки в сайдбаре) реально управляют микрофоном LiveKit
+  useEffect(() => {
+    if (deafened || micMuted) {
+      if (isMicrophoneEnabled) {
+        localParticipant.setMicrophoneEnabled(false).catch(() => {});
+      }
+    } else if (!isMicrophoneEnabled) {
+      localParticipant.setMicrophoneEnabled(true).catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deafened, micMuted, localParticipant]);
+
+  // Дефен глушит ВЫХОДЯЩИЙ звук на уровне <audio> элементов (страховка к RoomAudioRenderer)
+  useEffect(() => {
+    containerRef.current
+      ?.querySelectorAll("audio")
+      .forEach((el) => {
+        el.muted = deafened;
+        if (!deafened) el.volume = 1;
+      });
+  }, [deafened, participants]);
+
   useEffect(() => {
     if (!onMembersChange) return;
     onMembersChange(
       participants.map((p) => ({
         identity: p.identity,
         name: p.name || p.identity,
-        isSpeaking: p.isSpeaking,
+        // При дефене не показываем «говорит» даже если LiveKit это видит
+        isSpeaking: !deafened && p.isSpeaking,
         isMuted: !p.isMicrophoneEnabled,
       }))
     );
-  }, [participants, onMembersChange]);
+  }, [participants, onMembersChange, deafened]);
 
   const toggleMic = () => {
-    if (isMicrophoneEnabled) sounds.mute();
-    else sounds.unmute();
-    localParticipant.setMicrophoneEnabled(!isMicrophoneEnabled);
+    if (deafened) {
+      // Включение микрофона при дефене = undeafen
+      sounds.undeafen();
+      setDeafened(false);
+      setMicMuted(false);
+      return;
+    }
+    const nextEnabled = !isMicrophoneEnabled;
+    if (nextEnabled) sounds.unmute();
+    else sounds.mute();
+    setMicMuted(!nextEnabled);
+    localParticipant.setMicrophoneEnabled(nextEnabled);
   };
   const toggleCam = () => localParticipant.setCameraEnabled(!isCameraEnabled);
   const toggleScreen = () => {
@@ -84,7 +122,10 @@ export function VoiceStage({
       : "grid-cols-2 lg:grid-cols-3 max-w-6xl";
 
   return (
-    <div className="flex-1 flex flex-col bg-[#0b0c10] relative overflow-hidden">
+    <div
+      ref={containerRef}
+      className="flex-1 flex flex-col bg-[#0b0c10] relative overflow-hidden"
+    >
       <div className="flex-1 flex items-center justify-center p-6 overflow-y-auto">
         <div className={`grid ${gridCols} gap-4 w-full mx-auto`}>
           {screenTracks.map((st) => (
@@ -118,11 +159,12 @@ export function VoiceStage({
             );
             const initial = (p.name || p.identity || "?")[0].toUpperCase();
             const avatarUrl = avatarMap?.[p.identity] ?? null;
+            const speaking = !deafened && p.isSpeaking;
             return (
               <div
                 key={p.identity}
                 className={`relative aspect-video rounded-2xl overflow-hidden flex items-center justify-center transition-all border-2 ${
-                  p.isSpeaking
+                  speaking
                     ? "border-emerald-400 shadow-[0_0_24px_rgba(52,211,153,0.28)]"
                     : "border-white/[0.06]"
                 } bg-gradient-to-br from-[#23242e] to-[#171820]`}
@@ -149,7 +191,7 @@ export function VoiceStage({
                 ) : (
                   <div
                     className={`w-24 h-24 rounded-full flex items-center justify-center text-3xl font-bold text-white shadow-xl bg-gradient-to-br from-indigo-500 to-violet-600 overflow-hidden transition-transform ${
-                      p.isSpeaking ? "scale-105 ring-4 ring-emerald-400/50" : ""
+                      speaking ? "scale-105 ring-4 ring-emerald-400/50" : ""
                     }`}
                   >
                     {avatarUrl ? (
@@ -163,7 +205,7 @@ export function VoiceStage({
                 <div className="absolute left-3 bottom-3 px-2.5 py-1 rounded-lg bg-black/55 backdrop-blur text-xs font-medium text-white flex items-center gap-1.5">
                   <span
                     className={`w-2 h-2 rounded-full ${
-                      p.isSpeaking ? "bg-emerald-400" : "bg-zinc-500"
+                      speaking ? "bg-emerald-400" : "bg-zinc-500"
                     }`}
                   />
                   <span>{p.name || p.identity}</span>
@@ -200,9 +242,15 @@ export function VoiceStage({
 
           <button
             onClick={() => {
-              if (deafened) sounds.undeafen();
-              else sounds.deafen();
-              setDeafened(!deafened);
+              if (deafened) {
+                sounds.undeafen();
+                setDeafened(false);
+                setMicMuted(false);
+              } else {
+                sounds.deafen();
+                setDeafened(true);
+                setMicMuted(true);
+              }
             }}
             title={deafened ? "Включить звук" : "Выключить звук"}
             className={`w-11 h-11 rounded-xl flex items-center justify-center text-lg transition ${
@@ -248,7 +296,7 @@ export function VoiceStage({
         </div>
       </div>
 
-      {!deafened && <RoomAudioRenderer />}
+      <RoomAudioRenderer />
     </div>
   );
 }

@@ -11,6 +11,13 @@ export interface Profile {
   created_at: string;
 }
 
+export interface ServerMember {
+  id: string;
+  server_id: string;
+  user_id: string;
+  joined_at?: string | null;
+}
+
 export interface Server {
   id: string;
   name: string;
