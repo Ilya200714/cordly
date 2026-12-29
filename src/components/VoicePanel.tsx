@@ -74,33 +74,52 @@ const ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun1.l.google.com:19302" },
   { urls: "stun:stun.services.mozilla.com" },
   { urls: "stun:stun.cloudflare.com:3478" },
-  { urls: "stun:openrelay.metered.ca:3478" },
   {
-    urls: "turn:openrelay.metered.ca:3478",
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
-  {
-    urls: "turn:openrelay.metered.ca:80",
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
-  {
-    urls: "turn:openrelay.metered.ca:443?transport=tcp",
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
-  {
-    urls: "turn:openrelay.metered.ca:3389",
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
-  {
-    urls: "turns:openrelay.metered.ca:5349",
-    username: "openrelayproject",
-    credential: "openrelayproject",
+    urls: [
+      "turn:turn.evan-brass.net:3478?transport=udp",
+      "turn:turn.evan-brass.net:3478?transport=tcp",
+      "turns:turn.evan-brass.net:443?transport=tcp",
+    ],
+    username: "guest",
+    credential: "password",
   },
 ];
+
+// Metered Open Relay (staticauth): публичный shared-secret доступ, который
+// сам Metered публикует для сторонних сервисов (Nextcloud и т.п.).
+// Логин вида "<exp>:<id>", пароль — base64(HMAC-SHA1(secret, username)).
+async function meteredStaticAuthIceServers(): Promise<RTCIceServer[]> {
+  try {
+    const expiry = Math.floor(Date.now() / 1000) + 6 * 24 * 3600;
+    const username = `${expiry}:cordly`;
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode("openrelayprojectsecret"),
+      { name: "HMAC", hash: "SHA-1" },
+      false,
+      ["sign"]
+    );
+    const sig = await crypto.subtle.sign(
+      "HMAC",
+      key,
+      new TextEncoder().encode(username)
+    );
+    const credential = btoa(String.fromCharCode(...new Uint8Array(sig)));
+    return [
+      {
+        urls: [
+          "turn:staticauth.openrelay.metered.ca:80",
+          "turn:staticauth.openrelay.metered.ca:443?transport=tcp",
+          "turns:staticauth.openrelay.metered.ca:5349?transport=tcp",
+        ],
+        username,
+        credential,
+      },
+    ];
+  } catch {
+    return [];
+  }
+}
 
 interface MeshPeer {
   connId: string;
@@ -1495,6 +1514,19 @@ export function VoiceConnection({
   const joinedAtRef = useRef(Date.now());
   const channelRef = useRef<RealtimeChannel | null>(null);
   const peersRef = useRef<Map<string, PeerRuntime>>(new Map());
+  const iceServersRef = useRef<RTCIceServer[]>(ICE_SERVERS);
+  useEffect(() => {
+    let cancelled = false;
+    meteredStaticAuthIceServers()
+      .then((dyn) => {
+        if (!cancelled && dyn.length > 0)
+          iceServersRef.current = [...ICE_SERVERS, ...dyn];
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const initiateOfferRef = useRef<
     (peer: PeerRuntime, iceRestart?: boolean) => Promise<void>
   >(async () => {});
@@ -1797,7 +1829,7 @@ export function VoiceConnection({
       const existing = peersRef.current.get(remoteConnId);
       if (existing) return existing;
 
-      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
       const peer: PeerRuntime = {
         connId: remoteConnId,
         userId: remoteUserId,
